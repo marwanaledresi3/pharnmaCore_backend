@@ -30,8 +30,24 @@ const VALID_SOURCE_TYPES = [
   'credit_note',
   'debit_note',
   'payroll',
-  'depreciation', 'asset_disposal', 'asset_purchase',
-  'custody', 'custody_settlement', 'advance', 'advance_payment',
+  'depreciation',
+  'asset_disposal',
+  'asset_purchase',
+  'asset_maintenance',
+  'custody',
+  'custody_settlement',
+  'advance',
+  'advance_payment',
+  // مصادر وحدة البنوك والصناديق
+  'cash_transfer',
+  'cash_transfer_dispatch',
+  'cash_transfer_receipt',
+  'bank_transaction',
+  'bank_opening',
+  'cash_register_opening',
+  'cheque',
+  'cash_shift_variance',
+  'bank_reconciliation',
 ];
 
 class JournalEntry {

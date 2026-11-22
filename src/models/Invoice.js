@@ -391,6 +391,7 @@ class Invoice {
          p.external_reference,
          p.voucher_number,
          p.payment_type,
+         p.status,
          p.notes,
          p.description,
          p.created_at
@@ -524,10 +525,10 @@ class Invoice {
     // 2) حساب المجموع + الحالة
     const r = await client.query(
       `UPDATE invoices SET
-         paid_amount = COALESCE((SELECT SUM(amount) FROM payments WHERE invoice_id = $1), 0),
+         paid_amount = COALESCE((SELECT SUM(amount) FROM payments WHERE invoice_id = $1 AND status = 'confirmed'), 0),
          status = CASE
-           WHEN COALESCE((SELECT SUM(amount) FROM payments WHERE invoice_id = $1), 0) >= total - 0.01 THEN 'paid'
-           WHEN COALESCE((SELECT SUM(amount) FROM payments WHERE invoice_id = $1), 0) > 0 THEN 'partial'
+           WHEN COALESCE((SELECT SUM(amount) FROM payments WHERE invoice_id = $1 AND status = 'confirmed'), 0) >= total - 0.01 THEN 'paid'
+           WHEN COALESCE((SELECT SUM(amount) FROM payments WHERE invoice_id = $1 AND status = 'confirmed'), 0) > 0 THEN 'partial'
            ELSE 'unpaid'
          END
        WHERE id = $1

@@ -93,6 +93,15 @@ const remove = asyncHandler(async (req, res) => {
   res.json({ success: true, data: { deleted: true } });
 });
 
+const submit = asyncHandler(async (req, res) => {
+  const result = await service.submit(req.user.company_id, req.user.id, req.params.id, req.body);
+  res.json({ success: true, data: result });
+});
+
+const postApproved = asyncHandler(async (req, res) => {
+  const result = await service.postApproved(req.user.company_id, req.user.id, req.params.id, req.body);
+  res.json({ success: true, data: result });
+});
 module.exports = {
   list,
   getOne,
@@ -100,4 +109,6 @@ module.exports = {
   pay,
   cancel,
   remove,
+  submit,
+  postApproved,
 };

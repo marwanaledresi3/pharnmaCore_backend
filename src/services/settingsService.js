@@ -39,6 +39,13 @@ const SETTINGS_SCHEMA = {
   numbering_padding:                { type: 'number', min: 1, max: 10 },
   numbering_reset_yearly:           { type: 'boolean' },
 
+  numbering_cash_transfer_prefix:         { type: 'string', maxLength: 10 },
+  numbering_cash_shift_prefix:            { type: 'string', maxLength: 10 },
+  numbering_bank_transaction_prefix:      { type: 'string', maxLength: 10 },
+  numbering_cheque_prefix:                { type: 'string', maxLength: 10 },
+  numbering_bank_statement_import_prefix: { type: 'string', maxLength: 10 },
+  numbering_bank_reconciliation_prefix:   { type: 'string', maxLength: 10 },
+
   // ── Inventory ──
   inventory_method:                   { type: 'string', enum: ['fifo', 'lifo', 'average'] },
   inventory_allow_negative:           { type: 'boolean' },
@@ -232,6 +239,10 @@ const SETTINGS_SCHEMA = {
   numbering_asset_padding:        { type: 'number', min: 1, max: 10 },
   fa_default_depreciation_method: { type: 'string', enum: ['straight_line', 'declining_balance', 'units_of_production'] },
   fa_auto_post_depreciation:      { type: 'boolean' },
+
+  approvals_enabled:                 { type: 'boolean' },
+numbering_approval_request_prefix: { type: 'string', maxLength: 10 },
+numbering_custom_request_prefix:   { type: 'string', maxLength: 10 },
 };
 
 // ═══════════════════════════════════════════════════════════════════════════

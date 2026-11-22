@@ -10,7 +10,7 @@ async function finalize(client, companyId, returnId, entryId) {
   const upd = await client.query(
     `UPDATE returns
      SET status = 'confirmed', journal_entry_id = $1
-     WHERE id = $2 AND company_id = $3 AND status = 'draft'
+     WHERE id = $2 AND company_id = $3 AND status IN ('draft', 'approved')
      RETURNING id`,
     [entryId, returnId, companyId]
   );

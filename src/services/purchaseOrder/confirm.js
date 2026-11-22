@@ -11,10 +11,14 @@ const { handlePayment } = require('./helpers/payment');
 const { updateProductCost } = require('./helpers/products');
 const { markQRUsed } = require('./helpers/qr');
 
+const approvalEngine = require('../approvals/approvalEngineService');
+const { submitPurchaseOrderInTx } = require('./submit');
+const { setTenantContext } = require('../treasury/treasuryHelper');
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 async function confirm(companyId, userId, orderId, opts = {}) {
   const client = await pool.connect();
+  let transactionStarted = false;
   let result = null;
   let supplierCompanyId = null;
   let orderRef = null;
@@ -22,10 +26,28 @@ async function confirm(companyId, userId, orderId, opts = {}) {
 
   try {
     await client.query('BEGIN');
+    transactionStarted = true;
+    await setTenantContext(client, companyId, userId);
 
     const order = await loadOrderForConfirm(client, companyId, orderId);
     orderRef = order;
     supplierCompanyId = order.supplier_company_id;
+
+    let approvalOutcome = null;
+    if (!order.supplier_company_id && order.status === 'draft') {
+      approvalOutcome = await submitPurchaseOrderInTx(client, companyId, userId, order);
+      if (!approvalOutcome.auto_approved) {
+        await client.query('COMMIT');
+        transactionStarted = false;
+        await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
+        return {
+          id: order.id,
+          status: 'pending_approval',
+          pending_approval: true,
+          approval_request: approvalOutcome.request,
+        };
+      }
+    }
 
     const totalNum = Number(order.total);
     if (!Number.isFinite(totalNum) || totalNum < 0) throw new ApiError(500, `Invalid order.total: ${order.total}`);
@@ -85,6 +107,11 @@ async function confirm(companyId, userId, orderId, opts = {}) {
     }
 
     await client.query('COMMIT');
+    transactionStarted = false;
+
+    if (approvalOutcome) {
+      await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
+    }
 
     result = {
       id: order.id, status: 'confirmed', journal_entry_id: buyerEntryId,
@@ -103,7 +130,9 @@ async function confirm(companyId, userId, orderId, opts = {}) {
       qr_marked: qrMarked,
     };
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (transactionStarted) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
     throw err;
   } finally {
     client.release();
@@ -186,9 +215,16 @@ async function loadOrderForConfirm(client, companyId, orderId) {
   if (!order) throw new ApiError(404, 'Purchase order not found');
 
   if (order.supplier_company_id) {
-    if (order.status !== 'approved') throw new ApiError(400, 'Network purchase orders must be approved by the supplier first');
+    if (order.status !== 'approved') {
+      throw new ApiError(400, 'Network purchase orders must be approved by the supplier first');
+    }
   } else {
-    if (order.status !== 'draft') throw new ApiError(400, 'Only draft local purchase orders can be confirmed');
+    if (['pending_approval', 'returned_for_edit'].includes(order.status)) {
+      throw new ApiError(400, 'أمر الشراء بانتظار الاعتماد في مركز الموافقات');
+    }
+    if (!['draft', 'approved'].includes(order.status)) {
+      throw new ApiError(400, 'Only draft or approved local purchase orders can be confirmed');
+    }
   }
 
   return order;

@@ -29,6 +29,14 @@ const create = asyncHandler(async (req, res) => {
 });
 
 /**
+ * POST /journal-entries/:id/submit
+ */
+
+const submit = asyncHandler(async (req, res) => {
+  const result = await service.submit(req.user.company_id, req.user.id, req.params.id);
+  res.json({ success: true, data: result });
+});
+/**
  * PATCH /journal-entries/:id
  */
 const update = asyncHandler(async (req, res) => {
@@ -75,4 +83,4 @@ const trialBalance = asyncHandler(async (req, res) => {
   res.json({ success: true, data });
 });
 
-module.exports = { list, getOne, create, update, post, unpost, remove, trialBalance };
+module.exports = { list, getOne, create, update, post, unpost, remove, trialBalance,submit };

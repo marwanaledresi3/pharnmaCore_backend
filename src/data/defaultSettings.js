@@ -45,6 +45,13 @@ module.exports = [
   { key: 'numbering_padding',               value: 5 },       // 0001
   { key: 'numbering_reset_yearly',          value: false },
 
+  { key: 'numbering_cash_transfer_prefix',         value: 'CTR-' },
+  { key: 'numbering_cash_shift_prefix',            value: 'SHF-' },
+  { key: 'numbering_bank_transaction_prefix',      value: 'BNK-' },
+  { key: 'numbering_cheque_prefix',                value: 'CHQ-' },
+  { key: 'numbering_bank_statement_import_prefix', value: 'BSI-' },
+  { key: 'numbering_bank_reconciliation_prefix',   value: 'BRC-' },
+
   // ═══════════════════════════════════════════════════
   // 4) المخزون (Inventory)
   // ═══════════════════════════════════════════════════
@@ -182,6 +189,10 @@ module.exports = [
   { key: 'delivery_note_auto_deduct_stock', value: true },
   { key: 'delivery_note_require_signature', value: false },
   { key: 'delivery_note_auto_invoice', value: false },
+
+  { key: 'approvals_enabled',                 value: true },
+{ key: 'numbering_approval_request_prefix', value: 'APR-' },
+{ key: 'numbering_custom_request_prefix',   value: 'REQ-' },
 
     ...require('./defaultSettings-hr'),
     ...require('./defaultSettings-fa'),

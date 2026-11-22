@@ -4,6 +4,7 @@
  */
 module.exports = {
   create: require('./create').create,
+  submit: require('./submit').submit,
   approve: require('./approve').approve,
   reject: require('./reject').reject,
   confirm: require('./confirm').confirm,

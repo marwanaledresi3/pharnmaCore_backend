@@ -12,7 +12,10 @@ function paginate(page, limit, def = 20, max = 100) {
 }
 
 const VALID_RETURN_TYPES = ['sale', 'purchase'];
-const VALID_STATUSES = ['draft', 'confirmed', 'cancelled'];
+const VALID_STATUSES = [
+  'draft', 'pending_approval', 'approved', 'rejected',
+  'returned_for_edit', 'confirmed', 'cancelled',
+];
 
 class Return {
   // ═══════════════════════════════════════════════════════════════

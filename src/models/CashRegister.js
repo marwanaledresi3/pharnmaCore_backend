@@ -3,22 +3,23 @@ const { pool } = require('../config/pool');
 const ApiError = require('../errors/ApiError');
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
-const VALID_TRANSFER_STATUSES = ['draft', 'confirmed', 'cancelled'];
+const VALID_TRANSFER_STATUSES = [
+  'draft',
+  'pending_approval',
+  'approved',
+  'in_transit',
+  'confirmed',
+  'rejected',
+  'cancelled',
+];
 
 class CashRegister {
-  // ═══════════════════════════════════════════════════════════════
-  // RESOLVE ACCOUNT
-  // ✅ يحدد الصندوق وحسابه المحاسبي المناسب:
-  //    1) cash_register_id الممرر صراحةً
-  //    2) الصندوق المرتبط بفرع المستخدم (branch_id)
-  //    3) الصندوق الافتراضي للشركة (is_default = true)
-  // ═══════════════════════════════════════════════════════════════
   static async resolveAccount(client, companyId, { cash_register_id = null, branch_id = null } = {}) {
     const executor = client || pool;
 
     if (cash_register_id) {
       const r = await executor.query(
-        `SELECT id, account_id, currency_id, name
+        `SELECT id, account_id, currency_id, name, require_shift
          FROM cash_registers
          WHERE id = $1 AND company_id = $2 AND is_active = true`,
         [cash_register_id, companyId]
@@ -31,20 +32,18 @@ class CashRegister {
 
     if (branch_id) {
       const br = await executor.query(
-        `SELECT id, account_id, currency_id, name
+        `SELECT id, account_id, currency_id, name, require_shift
          FROM cash_registers
          WHERE company_id = $1 AND branch_id = $2 AND is_active = true
          ORDER BY is_default DESC, created_at ASC
          LIMIT 1`,
         [companyId, branch_id]
       );
-      if (br.rowCount) {
-        return br.rows[0];
-      }
+      if (br.rowCount) return br.rows[0];
     }
 
     const def = await executor.query(
-      `SELECT id, account_id, currency_id, name
+      `SELECT id, account_id, currency_id, name, require_shift
        FROM cash_registers
        WHERE company_id = $1 AND is_default = true AND is_active = true
        LIMIT 1`,
@@ -57,10 +56,38 @@ class CashRegister {
     return def.rows[0];
   }
 
-  // ═══════════════════════════════════════════════════════════════
-  // CREATE CASH REGISTER
-  // ✅ ينشئ حساباً فرعياً تلقائياً تحت 1111 في شجرة الحسابات
-  // ═══════════════════════════════════════════════════════════════
+  /**
+   * قفل سجل الصندوق وحساب رصيده الدقيق داخل المعاملة لمنع السالب عند التزامن
+   */
+  static async lockAndGetBalance(client, companyId, cashRegisterId) {
+    const regRes = await client.query(
+      `SELECT * FROM cash_registers
+       WHERE id = $1 AND company_id = $2
+       FOR UPDATE`,
+      [cashRegisterId, companyId]
+    );
+    if (!regRes.rowCount) {
+      throw new ApiError(404, 'الصندوق النقدي غير موجود');
+    }
+    const register = regRes.rows[0];
+    if (!register.is_active) {
+      throw new ApiError(400, `الصندوق "${register.name}" غير نشط`);
+    }
+
+    const balRes = await client.query(
+      `SELECT COALESCE(SUM(jel.debit - jel.credit), 0)::numeric AS current_balance
+       FROM journal_entry_lines jel
+       JOIN journal_entries je ON je.id = jel.journal_entry_id
+       WHERE jel.account_id = $1
+         AND je.company_id = $2
+         AND je.status = 'posted'`,
+      [register.account_id, companyId]
+    );
+
+    const currentBalance = round2(balRes.rows[0].current_balance);
+    return { register, currentBalance };
+  }
+
   static async create(client, companyId, data) {
     const {
       name,
@@ -68,6 +95,10 @@ class CashRegister {
       branch_id,
       currency_id,
       responsible_user_id,
+      opening_balance = 0,
+      opening_balance_date = null,
+      require_shift = true,
+      require_shift_close_approval = true,
       is_default = false,
       notes,
     } = data;
@@ -76,33 +107,30 @@ class CashRegister {
       throw new ApiError(400, 'اسم الصندوق مطلوب');
     }
 
-    // 1) تحديد العملة
+    const openBal = round2(opening_balance || 0);
+    if (openBal < 0) {
+      throw new ApiError(400, 'الرصيد الافتتاحي لا يمكن أن يكون سالباً');
+    }
+
     let targetCurrencyId = currency_id;
     if (!targetCurrencyId) {
       const compRes = await client.query(
         `SELECT currency_id FROM companies WHERE id = $1`,
         [companyId]
       );
-      if (!compRes.rowCount) {
-        throw new ApiError(404, 'الشركة غير موجودة');
-      }
+      if (!compRes.rowCount) throw new ApiError(404, 'الشركة غير موجودة');
       targetCurrencyId = compRes.rows[0].currency_id;
     } else {
       const curCheck = await client.query(`SELECT id FROM currencies WHERE id = $1`, [targetCurrencyId]);
-      if (!curCheck.rowCount) {
-        throw new ApiError(400, `Currency ${targetCurrencyId} not found`);
-      }
+      if (!curCheck.rowCount) throw new ApiError(400, `Currency ${targetCurrencyId} not found`);
     }
 
-    // 2) التحقق من الفرع والمستخدم إن وُجدا
     if (branch_id) {
       const bCheck = await client.query(
         `SELECT id FROM branches WHERE id = $1 AND company_id = $2`,
         [branch_id, companyId]
       );
-      if (!bCheck.rowCount) {
-        throw new ApiError(400, 'الفرع المحدد غير موجود في هذه الشركة');
-      }
+      if (!bCheck.rowCount) throw new ApiError(400, 'الفرع المحدد غير موجود في هذه الشركة');
     }
 
     if (responsible_user_id) {
@@ -110,12 +138,9 @@ class CashRegister {
         `SELECT id FROM users WHERE id = $1 AND company_id = $2`,
         [responsible_user_id, companyId]
       );
-      if (!uCheck.rowCount) {
-        throw new ApiError(400, 'المستخدم المسؤول غير موجود في هذه الشركة');
-      }
+      if (!uCheck.rowCount) throw new ApiError(400, 'المستخدم المسؤول غير موجود في هذه الشركة');
     }
 
-    // 3) جلب الحساب الأب للصناديق (1111)
     const parentAccRes = await client.query(
       `SELECT id FROM chart_of_accounts WHERE company_id = $1 AND code = '1111' LIMIT 1`,
       [companyId]
@@ -125,7 +150,6 @@ class CashRegister {
     }
     const parentAccountId = parentAccRes.rows[0].id;
 
-    // 4) توليد كود الحساب الفرعي التالي (111102, 111103...)
     const maxCodeRes = await client.query(
       `SELECT COALESCE(MAX(CAST(code AS BIGINT)), 111100) + 1 AS next_code
        FROM chart_of_accounts
@@ -134,7 +158,6 @@ class CashRegister {
     );
     const nextAccountCode = String(maxCodeRes.rows[0].next_code);
 
-    // 5) إنشاء الحساب المحاسبي للصندوق
     const accInsert = await client.query(
       `INSERT INTO chart_of_accounts (company_id, code, name, account_type, parent_id, is_active)
        VALUES ($1, $2, $3, 'asset', $4, true)
@@ -143,7 +166,6 @@ class CashRegister {
     );
     const newAccountId = accInsert.rows[0].id;
 
-    // 6) إلغاء الافتراضية عن الصناديق الأخرى إذا كان هذا افتراضياً
     if (Boolean(is_default)) {
       await client.query(
         `UPDATE cash_registers SET is_default = false WHERE company_id = $1 AND is_default = true`,
@@ -155,13 +177,14 @@ class CashRegister {
       ? String(code).trim()
       : `CASH-${nextAccountCode.slice(-2)}`;
 
-    // 7) إدراج الصندوق
     const r = await client.query(
       `INSERT INTO cash_registers (
         company_id, branch_id, code, name, account_id, currency_id,
-        responsible_user_id, is_default, is_active, notes
+        responsible_user_id, opening_balance, opening_balance_date,
+        require_shift, require_shift_close_approval,
+        is_default, is_active, notes
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, $9)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, true, $13)
       RETURNING *`,
       [
         companyId,
@@ -171,23 +194,40 @@ class CashRegister {
         newAccountId,
         targetCurrencyId,
         responsible_user_id || null,
+        openBal,
+        opening_balance_date || new Date().toISOString().slice(0, 10),
+        Boolean(require_shift),
+        Boolean(require_shift_close_approval),
         Boolean(is_default),
         notes || null,
       ]
     );
 
-    return r.rows[0];
+    const created = r.rows[0];
+
+    // ربط أمين الصندوق في cash_register_users تلقائياً
+    if (responsible_user_id) {
+      await client.query(
+        `INSERT INTO cash_register_users (
+           company_id, cash_register_id, user_id, can_view, can_operate, can_open_shift, can_close_shift
+         )
+         VALUES ($1, $2, $3, true, true, true, true)
+         ON CONFLICT (cash_register_id, user_id) DO NOTHING`,
+        [companyId, created.id, responsible_user_id]
+      );
+    }
+
+    return created;
   }
 
-  // ═══════════════════════════════════════════════════════════════
-  // UPDATE CASH REGISTER
-  // ═══════════════════════════════════════════════════════════════
   static async update(client, companyId, id, data) {
     const {
       name,
       code,
       branch_id,
       responsible_user_id,
+      require_shift,
+      require_shift_close_approval,
       is_default,
       is_active,
       notes,
@@ -214,16 +254,20 @@ class CashRegister {
            code = COALESCE($2, code),
            branch_id = $3,
            responsible_user_id = $4,
-           is_default = COALESCE($5, is_default),
-           is_active = COALESCE($6, is_active),
-           notes = COALESCE($7, notes)
-       WHERE id = $8 AND company_id = $9
+           require_shift = COALESCE($5, require_shift),
+           require_shift_close_approval = COALESCE($6, require_shift_close_approval),
+           is_default = COALESCE($7, is_default),
+           is_active = COALESCE($8, is_active),
+           notes = COALESCE($9, notes)
+       WHERE id = $10 AND company_id = $11
        RETURNING *`,
       [
         name !== undefined ? String(name).trim() : null,
         code !== undefined ? String(code).trim() : null,
         branch_id !== undefined ? branch_id : existing.branch_id,
         responsible_user_id !== undefined ? responsible_user_id : existing.responsible_user_id,
+        require_shift !== undefined ? Boolean(require_shift) : null,
+        require_shift_close_approval !== undefined ? Boolean(require_shift_close_approval) : null,
         is_default !== undefined ? Boolean(is_default) : null,
         is_active !== undefined ? Boolean(is_active) : null,
         notes !== undefined ? notes : null,
@@ -246,12 +290,20 @@ class CashRegister {
       );
     }
 
+    if (responsible_user_id) {
+      await client.query(
+        `INSERT INTO cash_register_users (
+           company_id, cash_register_id, user_id, can_view, can_operate, can_open_shift, can_close_shift
+         )
+         VALUES ($1, $2, $3, true, true, true, true)
+         ON CONFLICT (cash_register_id, user_id) DO NOTHING`,
+        [companyId, id, responsible_user_id]
+      );
+    }
+
     return r.rows[0];
   }
 
-  // ═══════════════════════════════════════════════════════════════
-  // FIND BY ID
-  // ═══════════════════════════════════════════════════════════════
   static async findById(client, companyId, id) {
     const executor = client || pool;
     const r = await executor.query(
@@ -282,9 +334,6 @@ class CashRegister {
     return r.rows[0] || null;
   }
 
-  // ═══════════════════════════════════════════════════════════════
-  // LIST
-  // ═══════════════════════════════════════════════════════════════
   static async list(companyId, filters = {}) {
     const { branch_id, is_active, search } = filters;
 
@@ -337,26 +386,29 @@ class CashRegister {
     return rows;
   }
 
-  // ═══════════════════════════════════════════════════════════════
-  // CREATE CASH TRANSFER
-  // ✅ تحويل نقدي بين صندوقين أو بين صندوق وبنك
-  // ═══════════════════════════════════════════════════════════════
   static async createTransfer(client, companyId, data) {
     const {
       transfer_number,
       transfer_date,
-      from_cash_register_id,
-      to_cash_register_id,
+      from_cash_register_id = null,
+      to_cash_register_id = null,
+      from_bank_account_id = null,
+      to_bank_account_id = null,
+      from_shift_id = null,
+      to_shift_id = null,
       from_account_id,
       to_account_id,
       currency_id,
+      to_currency_id = null,
       exchange_rate = 1,
       amount,
+      to_amount = null,
+      in_transit_account_id = null,
+      external_reference = null,
       status = 'draft',
-      journal_entry_id = null,
-      notes,
+      notes = null,
+      idempotency_key = null,
       created_by,
-      confirmed_by = null,
     } = data;
 
     const amountNum = round2(amount);
@@ -368,78 +420,99 @@ class CashRegister {
       throw new ApiError(400, `Invalid status: '${status}'`);
     }
 
-    if (!currency_id) {
-      throw new ApiError(400, 'currency_id is required');
-    }
-
-    let resolvedFromAcc = from_account_id;
-    let resolvedToAcc = to_account_id;
-
-    if (from_cash_register_id) {
-      const r = await client.query(
-        `SELECT account_id FROM cash_registers WHERE id = $1 AND company_id = $2 AND is_active = true`,
-        [from_cash_register_id, companyId]
-      );
-      if (!r.rowCount) throw new ApiError(400, 'الصندوق المحوَّل منه غير موجود أو غير نشط');
-      resolvedFromAcc = r.rows[0].account_id;
-    }
-
-    if (to_cash_register_id) {
-      const r = await client.query(
-        `SELECT account_id FROM cash_registers WHERE id = $1 AND company_id = $2 AND is_active = true`,
-        [to_cash_register_id, companyId]
-      );
-      if (!r.rowCount) throw new ApiError(400, 'الصندوق المحوَّل إليه غير موجود أو غير نشط');
-      resolvedToAcc = r.rows[0].account_id;
-    }
-
-    if (!resolvedFromAcc || !resolvedToAcc || resolvedFromAcc === resolvedToAcc) {
-      throw new ApiError(400, 'يجب تحديد حسابين مختلفين للتحويل النقدي');
+    if (!currency_id) throw new ApiError(400, 'currency_id is required');
+    if (!from_account_id || !to_account_id || from_account_id === to_account_id) {
+      throw new ApiError(400, 'يجب تحديد حسابين مختلفين للتحويل المالي');
     }
 
     const r = await client.query(
       `INSERT INTO cash_transfers (
         company_id, transfer_number, transfer_date,
         from_cash_register_id, to_cash_register_id,
-        from_account_id, to_account_id, currency_id, exchange_rate,
-        amount, status, journal_entry_id, notes, created_by,
-        confirmed_by, confirmed_at
+        from_bank_account_id, to_bank_account_id,
+        from_shift_id, to_shift_id,
+        from_account_id, to_account_id,
+        currency_id, to_currency_id, exchange_rate,
+        amount, to_amount, in_transit_account_id, external_reference,
+        status, notes, idempotency_key, created_by
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
       RETURNING *`,
       [
         companyId,
         transfer_number,
         transfer_date || new Date().toISOString().slice(0, 10),
-        from_cash_register_id || null,
-        to_cash_register_id || null,
-        resolvedFromAcc,
-        resolvedToAcc,
+        from_cash_register_id,
+        to_cash_register_id,
+        from_bank_account_id,
+        to_bank_account_id,
+        from_shift_id,
+        to_shift_id,
+        from_account_id,
+        to_account_id,
         currency_id,
+        to_currency_id || currency_id,
         exchange_rate,
         amountNum,
+        to_amount !== null ? round2(to_amount) : amountNum,
+        in_transit_account_id,
+        external_reference,
         status,
-        journal_entry_id,
-        notes || null,
+        notes,
+        idempotency_key,
         created_by || null,
-        status === 'confirmed' ? (confirmed_by || created_by || null) : null,
-        status === 'confirmed' ? new Date() : null,
       ]
     );
 
     return r.rows[0];
   }
 
-  // ═══════════════════════════════════════════════════════════════
-  // LIST TRANSFERS
-  // ═══════════════════════════════════════════════════════════════
-  // ═══════════════════════════════════════════════════════════════
-  // LIST TRANSFERS
-  // ═══════════════════════════════════════════════════════════════
+  static async findTransferById(client, companyId, id) {
+    const executor = client || pool;
+    const r = await executor.query(
+      `SELECT
+         ct.*,
+         ct.from_cash_register_id AS from_register_id,
+         ct.to_cash_register_id   AS to_register_id,
+         fr.name AS from_register_name,
+         tr.name AS to_register_name,
+         fb.bank_name || ' - ' || fb.account_name AS from_bank_name,
+         tb.bank_name || ' - ' || tb.account_name AS to_bank_name,
+         fa.code AS from_account_code,
+         fa.name AS from_account_name,
+         ta.code AS to_account_code,
+         ta.name AS to_account_name,
+         c.code  AS currency_code,
+         c.symbol AS currency_symbol,
+         tc.code AS to_currency_code,
+         u.name  AS created_by_name,
+         ua.name AS approved_by_name,
+         ud.name AS dispatched_by_name,
+         ur.name AS received_by_name
+       FROM cash_transfers ct
+       LEFT JOIN cash_registers fr ON fr.id = ct.from_cash_register_id
+       LEFT JOIN cash_registers tr ON tr.id = ct.to_cash_register_id
+       LEFT JOIN bank_accounts fb ON fb.id = ct.from_bank_account_id
+       LEFT JOIN bank_accounts tb ON tb.id = ct.to_bank_account_id
+       JOIN chart_of_accounts fa ON fa.id = ct.from_account_id
+       JOIN chart_of_accounts ta ON ta.id = ct.to_account_id
+       JOIN currencies c ON c.id = ct.currency_id
+       LEFT JOIN currencies tc ON tc.id = ct.to_currency_id
+       LEFT JOIN users u  ON u.id  = ct.created_by
+       LEFT JOIN users ua ON ua.id = ct.approved_by
+       LEFT JOIN users ud ON ud.id = ct.dispatched_by
+       LEFT JOIN users ur ON ur.id = ct.received_by
+       WHERE ct.id = $1 AND ct.company_id = $2`,
+      [id, companyId]
+    );
+    return r.rows[0] || null;
+  }
+
   static async listTransfers(companyId, filters = {}) {
     const {
       cash_register_id,
       register_id,
+      bank_account_id,
       status,
       date_from,
       date_to,
@@ -462,6 +535,12 @@ class CashRegister {
       conds.push(`(ct.from_cash_register_id = $${p} OR ct.to_cash_register_id = $${p})`);
     }
 
+    if (bank_account_id) {
+      params.push(bank_account_id);
+      const p = params.length;
+      conds.push(`(ct.from_bank_account_id = $${p} OR ct.to_bank_account_id = $${p})`);
+    }
+
     if (status && VALID_TRANSFER_STATUSES.includes(status)) {
       params.push(status);
       conds.push(`ct.status = $${params.length}`);
@@ -482,9 +561,12 @@ class CashRegister {
       const p = params.length;
       conds.push(`(
         ct.transfer_number ILIKE $${p}
+        OR ct.external_reference ILIKE $${p}
         OR ct.notes ILIKE $${p}
         OR fr.name ILIKE $${p}
         OR tr.name ILIKE $${p}
+        OR fb.account_name ILIKE $${p}
+        OR tb.account_name ILIKE $${p}
       )`);
     }
 
@@ -500,19 +582,25 @@ class CashRegister {
          fr.code AS from_register_code,
          tr.name AS to_register_name,
          tr.code AS to_register_code,
+         fb.bank_name || ' - ' || fb.account_name AS from_bank_name,
+         tb.bank_name || ' - ' || tb.account_name AS to_bank_name,
          fa.code AS from_account_code,
          fa.name AS from_account_name,
          ta.code AS to_account_code,
          ta.name AS to_account_name,
          c.code  AS currency_code,
          c.symbol AS currency_symbol,
+         tc.code AS to_currency_code,
          u.name  AS created_by_name
        FROM cash_transfers ct
        LEFT JOIN cash_registers fr ON fr.id = ct.from_cash_register_id
        LEFT JOIN cash_registers tr ON tr.id = ct.to_cash_register_id
+       LEFT JOIN bank_accounts fb ON fb.id = ct.from_bank_account_id
+       LEFT JOIN bank_accounts tb ON tb.id = ct.to_bank_account_id
        JOIN chart_of_accounts fa ON fa.id = ct.from_account_id
        JOIN chart_of_accounts ta ON ta.id = ct.to_account_id
        JOIN currencies c ON c.id = ct.currency_id
+       LEFT JOIN currencies tc ON tc.id = ct.to_currency_id
        LEFT JOIN users u ON u.id = ct.created_by
        WHERE ${where}
        ORDER BY ct.transfer_date DESC, ct.created_at DESC
@@ -525,12 +613,13 @@ class CashRegister {
        FROM cash_transfers ct
        LEFT JOIN cash_registers fr ON fr.id = ct.from_cash_register_id
        LEFT JOIN cash_registers tr ON tr.id = ct.to_cash_register_id
+       LEFT JOIN bank_accounts fb ON fb.id = ct.from_bank_account_id
+       LEFT JOIN bank_accounts tb ON tb.id = ct.to_bank_account_id
        WHERE ${where}`,
       params.slice(0, -2)
     );
 
     const total = countRes.rows[0].total;
-
     return {
       items: rows,
       pagination: {
@@ -544,3 +633,4 @@ class CashRegister {
 }
 
 module.exports = CashRegister;
+module.exports.VALID_TRANSFER_STATUSES = VALID_TRANSFER_STATUSES;

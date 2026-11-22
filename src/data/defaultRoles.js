@@ -98,6 +98,19 @@ module.exports = [
 
       'custody.read', 'custody.create', 'custody.settle',
       'advances.read', 'advances.create', 'advances.approve', 'advances.pay',
+
+      // وحدة البنوك والصناديق
+      'bank_accounts.view', 'bank_accounts.create', 'bank_accounts.update', 'bank_accounts.deactivate',
+      'cash_registers.manage',
+      'cash_shifts.open', 'cash_shifts.close', 'cash_shifts.approve',
+      'cash_transfers.approve', 'cash_transfers.dispatch', 'cash_transfers.confirm',
+      'payments.confirm', 'payments.cancel',
+      'cheques.view', 'cheques.manage',
+      'bank_transactions.view', 'bank_transactions.create', 'bank_transactions.post',
+      'bank_reconciliation.create', 'bank_reconciliation.confirm', 'bank_reconciliation.override',
+      'financial_reports.view',
+
+      'approvals.view', 'approvals.request', 'approvals.decide', 'approvals.delegate', 'approvals.workflows_manage', 'approvals.reports_view',
     ],
   },
 
@@ -143,6 +156,17 @@ module.exports = [
 
       'custody.read', 'custody.settle',
       'advances.read', 'advances.approve', 'advances.pay',
+
+      // وحدة البنوك والصناديق
+      'bank_accounts.view', 'bank_accounts.create', 'bank_accounts.update',
+      'cash_shifts.open', 'cash_shifts.close', 'cash_shifts.approve',
+      'cash_transfers.approve', 'cash_transfers.dispatch', 'cash_transfers.confirm',
+      'payments.confirm', 'payments.cancel',
+      'cheques.view', 'cheques.manage',
+      'bank_transactions.view', 'bank_transactions.create', 'bank_transactions.post',
+      'bank_reconciliation.create', 'bank_reconciliation.confirm',
+      'financial_reports.view',
+      'approvals.view', 'approvals.request', 'approvals.decide', 'approvals.delegate',
     ],
   },
 
@@ -175,8 +199,11 @@ module.exports = [
 
       'custody.read', 'custody.create', 'custody.settle',
       'advances.read', 'advances.create', 'advances.approve', 'advances.pay',
+
+      'approvals.view', 'approvals.request', 'approvals.decide', 'approvals.delegate',
     ],
   },
+  
 
   // ═══════════════════════════════════════════════════════════
   // 5) Employee — 🆕 موظف (ذاتي فقط)
@@ -199,6 +226,7 @@ module.exports = [
 
       'custody.read',
       'advances.read', 'advances.create',
+      'approvals.view', 'approvals.request',
     ],
   },
 
@@ -228,6 +256,8 @@ module.exports = [
       'b2b.view',
       'posts.view',
       'notifications.view', 'notifications.mark',
+      'approvals.view', 'approvals.request',
+
     ],
   },
 
@@ -256,6 +286,7 @@ module.exports = [
       'b2b.view', 'b2b.connect',
       'posts.view',
       'notifications.view', 'notifications.mark',
+      'approvals.view', 'approvals.request',
     ],
   },
 
@@ -283,6 +314,28 @@ module.exports = [
       'asset_categories.view',
       'fixed_assets.view', 'fixed_assets.transfer',
       'asset_maintenance.view', 'asset_maintenance.create',
+      'approvals.view', 'approvals.request',
+    ],
+  },
+
+  // ═══════════════════════════════════════════════════════════
+  // 9) Cashier — أمين صندوق
+  // ═══════════════════════════════════════════════════════════
+  {
+    name: 'Cashier',
+    description: 'أمين صندوق — إدارة الصناديق المخصصة له ووردياتها وسندات القبض والصرف',
+    is_system: false,
+    permissions: [
+      'cash_registers.view',
+      'cash_shifts.open', 'cash_shifts.close',
+      'payments.view', 'payments.create',
+      'cash_transfers.view', 'cash_transfers.create', 'cash_transfers.dispatch', 'cash_transfers.confirm',
+      'cheques.view',
+      'customers.view',
+      'suppliers.view',
+      'invoices.view',
+      'notifications.view', 'notifications.mark',
+      'approvals.view', 'approvals.request',
     ],
   },
 ];

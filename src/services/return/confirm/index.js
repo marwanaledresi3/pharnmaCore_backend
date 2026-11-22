@@ -11,6 +11,9 @@ const {
   getPurchaseReturnAccounts,
 } = require('../helpers/accounts');
 
+const approvalEngine = require('../../approvals/approvalEngineService');
+const { setTenantContext } = require('../../treasury/treasuryHelper');
+const { submitReturnInTx } = require('../submit');
 const confirm = async (companyId, userId, returnId) => {
   const client = await pool.connect();
   let transactionStarted = false;
@@ -25,6 +28,21 @@ const confirm = async (companyId, userId, returnId) => {
     const { ret, items } = await lockReturn(client, companyId, returnId);
     retData = ret;
 
+    await setTenantContext(client, companyId, userId);
+    if (ret.status === 'draft') {
+      const approvalOutcome = await submitReturnInTx(client, companyId, userId, ret);
+      if (!approvalOutcome.auto_approved) {
+        await client.query('COMMIT');
+        transactionStarted = false;
+        await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
+        return {
+          id: returnId,
+          status: 'pending_approval',
+          pending_approval: true,
+          approval_request: approvalOutcome.request,
+        };
+      }
+    }
     // 2) تعديل المخزون
     const { totalCostChange } = await applyInventory(
       client, companyId, userId, ret, items

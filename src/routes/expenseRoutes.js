@@ -11,7 +11,7 @@ const { body, param, query } = require('express-validator');
 
 router.use(authenticate, requireCompany);
 
-const STATUSES = ['draft', 'posted', 'partial', 'paid', 'cancelled'];
+const STATUSES = ['draft', 'pending_approval', 'approved', 'rejected', 'returned_for_edit', 'posted', 'partial', 'paid', 'cancelled'];
 const PAYMENT_TYPES = ['cash', 'credit', 'partial'];
 const PAYMENT_METHODS = ['cash', 'bank', 'cheque'];
 const EXPENSE_CATEGORIES = [
@@ -177,6 +177,7 @@ router.post(
     body('currency_id').isUUID(),
     body('expense_date').optional().isISO8601(),
     body('exchange_rate').optional().isFloat({ gt: 0 }),
+    body('save_as_draft').optional().isBoolean(),
     body('payment_type').optional().isIn(PAYMENT_TYPES),
     body('payment_method').optional().isIn(PAYMENT_METHODS),
     body('cash_register_id').optional({ nullable: true }).isUUID(),
@@ -243,6 +244,7 @@ router.post(
   [
     param('id').isUUID(),
     body('amount').optional().isFloat({ gt: 0 }),
+    body('bank_account_id').optional({ nullable: true }).isUUID(),
     body('method').optional().isIn(PAYMENT_METHODS),
     body('cash_register_id').optional({ nullable: true }).isUUID(),
     body('payment_date').optional().isISO8601(),
@@ -284,6 +286,21 @@ router.post(
   ctrl.cancel
 );
 
+router.post(
+  '/:id/submit',
+  authorize('expenses.create'),
+  [param('id').isUUID(), body('bank_account_id').optional({ nullable: true }).isUUID()],
+  validate,
+  ctrl.submit
+);
+
+router.post(
+  '/:id/post-approved',
+  authorize('expenses.update'),
+  [param('id').isUUID(), body('bank_account_id').optional({ nullable: true }).isUUID()],
+  validate,
+  ctrl.postApproved
+);
 // ═══════════════════════════════════════════════════════════════════════════
 // DELETE /expenses/:id
 // ═══════════════════════════════════════════════════════════════════════════

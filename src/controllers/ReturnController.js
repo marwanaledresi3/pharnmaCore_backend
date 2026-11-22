@@ -67,6 +67,14 @@ const createPurchase = asyncHandler(async (req, res) => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
+// POST /api/returns/:id/submit
+// ═══════════════════════════════════════════════════════════════════════════
+const submit = asyncHandler(async (req, res) => {
+  const result = await service.submit(req.user.company_id, req.user.id, req.params.id);
+  res.json({ success: true, data: result });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
 // POST /api/returns/:id/confirm
 // ═══════════════════════════════════════════════════════════════════════════
 const confirm = asyncHandler(async (req, res) => {
@@ -95,6 +103,7 @@ module.exports = {
   getOne,
   createSale,
   createPurchase,
+  submit,
   confirm,
   cancel,
 };

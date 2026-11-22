@@ -1,6 +1,8 @@
 // services/purchaseOrder/helpers/accounts.js
 const ApiError = require('../../../errors/ApiError');
 const CashRegister = require('../../../models/CashRegister');
+const BankAccount = require('../../../models/BankAccount');
+const CashRegisterShift = require('../../../models/CashRegisterShift');
 
 const CODES = {
   cash_box: '1111',
@@ -33,46 +35,109 @@ async function getSupplierAccounts(client, companyId) {
 }
 
 /**
- * تحديد الحساب النقدي/البنكي + cash_register_id
- * إذا كانت طريقة الدفع نقدية ('cash'):
- *   يستخدم الصندوق المحدد أو صندوق الفرع أو الصندوق الافتراضي للشركة عبر CashRegister.resolveAccount
- * وإلا (بنك / شيك / بطاقة / محفظة):
- *   يستخدم حساب البنك 1112
+ * تحديد الصندوق النقدي أو الحساب البنكي + الوردية + فحص الرصيد السالب عند الصرف
  */
-async function getCashAccount(client, companyId, method = 'cash', cashRegisterId = null, branchId = null) {
+async function getCashAccount(
+  client,
+  companyId,
+  method = 'cash',
+  cashRegisterId = null,
+  branchId = null,
+  {
+    bankAccountId = null,
+    direction = 'out',
+    amount = 0,
+    amountBase = 0,
+  } = {}
+) {
   const m = String(method || 'cash').toLowerCase();
   const useBank = ['bank', 'cheque', 'card', 'wallet'].includes(m);
 
-  if (!useBank) {
-    const resolved = await CashRegister.resolveAccount(client, companyId, {
-      cash_register_id: cashRegisterId,
-      branch_id: branchId,
-    });
+  if (useBank) {
+    let targetBankId = bankAccountId || null;
+    if (!targetBankId) {
+      const defBank = await client.query(
+        `SELECT id FROM bank_accounts
+         WHERE company_id = $1 AND is_active = TRUE
+         ORDER BY is_default DESC, created_at ASC
+         LIMIT 1`,
+        [companyId]
+      );
+      if (defBank.rowCount) targetBankId = defBank.rows[0].id;
+    }
+
+    if (targetBankId) {
+      const { account: bankAcc, currentBalance } = await BankAccount.lockAndGetBalance(
+        client, companyId, targetBankId
+      );
+      if (direction === 'out' && amount > 0 && currentBalance < amount - 0.01) {
+        throw new ApiError(
+          400,
+          `الرصيد البنكي غير كافٍ في "${bankAcc.account_name}" (المتاح: ${currentBalance}, المطلوب: ${amount})`
+        );
+      }
+      return {
+        accountId: bankAcc.account_id,
+        cashRegisterId: null,
+        bankAccountId: bankAcc.id,
+        shiftId: null,
+        label: `${bankAcc.bank_name} - ${bankAcc.account_name}`,
+      };
+    }
+
+    const r = await client.query(
+      `SELECT id, name FROM chart_of_accounts
+       WHERE company_id = $1 AND code = $2 AND is_active = TRUE
+       LIMIT 1`,
+      [companyId, CODES.bank]
+    );
+    if (!r.rowCount) {
+      throw new ApiError(500, `Bank account ${CODES.bank} not found for company ${companyId}.`);
+    }
     return {
-      accountId: resolved.account_id,
-      cashRegisterId: resolved.id,
-      label: resolved.name,
+      accountId: r.rows[0].id,
+      cashRegisterId: null,
+      bankAccountId: null,
+      shiftId: null,
+      label: r.rows[0].name || 'البنك',
     };
   }
 
-  const r = await client.query(
-    `SELECT id, name FROM chart_of_accounts WHERE company_id = $1 AND code = $2 AND is_active = TRUE LIMIT 1`,
-    [companyId, CODES.bank]
+  // مسار الصندوق النقدي
+  const resolved = await CashRegister.resolveAccount(client, companyId, {
+    cash_register_id: cashRegisterId,
+    branch_id: branchId,
+  });
+
+  const { register, currentBalance } = await CashRegister.lockAndGetBalance(
+    client, companyId, resolved.id
   );
 
-  if (!r.rowCount) {
-    throw new ApiError(500, `Bank account ${CODES.bank} not found for company ${companyId}.`);
+  if (direction === 'out' && amountBase > 0 && currentBalance < amountBase - 0.01) {
+    throw new ApiError(
+      400,
+      `رصيد الصندوق "${register.name}" غير كافٍ (المتاح: ${currentBalance}, المطلوب: ${amountBase})`
+    );
   }
+
+  const openShift = await CashRegisterShift.findOpenByRegister(client, companyId, register.id);
+  if (register.require_shift && !openShift) {
+    throw new ApiError(400, `يجب فتح وردية على الصندوق "${register.name}" قبل إتمام الدفع النقدي`);
+  }
+
   return {
-    accountId: r.rows[0].id,
-    cashRegisterId: null,
-    label: r.rows[0].name || 'البنك',
+    accountId: register.account_id,
+    cashRegisterId: register.id,
+    bankAccountId: null,
+    shiftId: openShift?.id || null,
+    label: register.name,
   };
 }
 
 async function getAccountsByCodes(client, companyId, codes) {
   const r = await client.query(
-    `SELECT code, id FROM chart_of_accounts WHERE company_id = $1 AND code = ANY($2::text[]) AND is_active = TRUE`,
+    `SELECT code, id FROM chart_of_accounts
+     WHERE company_id = $1 AND code = ANY($2::text[]) AND is_active = TRUE`,
     [companyId, Object.values(codes)]
   );
 

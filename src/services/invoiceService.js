@@ -425,7 +425,7 @@ const cancel = async (companyId, userId, id) => {
 
     // 3) التحقق من payments
     const paymentsCheck = await client.query(
-      `SELECT COUNT(*)::int AS cnt FROM payments WHERE invoice_id = $1 AND company_id = $2`,
+      `SELECT COUNT(*)::int AS cnt FROM payments WHERE invoice_id = $1 AND company_id = $2 AND status <> 'cancelled'`,
       [id, companyId]
     );
     if (paymentsCheck.rows[0].cnt > 0) {

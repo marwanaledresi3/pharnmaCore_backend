@@ -15,6 +15,13 @@ async function lockReturn(client, companyId, returnId) {
     throw new ApiError(400, 'Only draft returns can be confirmed');
   }
 
+  if (['pending_approval', 'returned_for_edit'].includes(ret.status)) {
+    throw new ApiError(400, 'المرتجع بانتظار الاعتماد في مركز الموافقات');
+  }
+  if (!['draft', 'approved'].includes(ret.status)) {
+    throw new ApiError(400, 'Only draft or approved returns can be confirmed');
+  }
+
   // البنود + conversion_factor (مضمّن)
   const itemsRes = await client.query(
     `SELECT ri.*, p.name AS product_name

@@ -57,7 +57,8 @@ const confirm = asyncHandler(async (req, res) => {
     req.user.company_id,
     req.user.id,
     req.params.id,
-    req.user.branch_id || null
+    req.user.branch_id || null,
+    req.body?.bank_account_id || null
   );
   res.json({ success: true, data: result });
 });
@@ -71,10 +72,22 @@ const cancel = asyncHandler(async (req, res) => {
   res.json({ success: true, data: result });
 });
 
+const submit = asyncHandler(async (req, res) => {
+  const result = await service.submit(
+    req.user.company_id,
+    req.user.id,
+    req.params.id,
+    req.user.branch_id || null
+  );
+  res.json({ success: true, data: result });
+});
+
+
 module.exports = {
   list,
   getOne,
   create,
   confirm,
   cancel,
+  submit,
 };

@@ -17,7 +17,7 @@ router.use(authenticate, requireCompany, requireInternal);
 // ═══════════════════════════════════════════════════════════════════════════
 
 const RETURN_TYPES = ['sales', 'purchase'];
-const STATUSES = ['draft', 'confirmed', 'cancelled'];
+const STATUSES = ['draft', 'pending_approval', 'approved', 'rejected', 'returned_for_edit', 'confirmed', 'cancelled'];
 
 // ═══════════════════════════════════════════════════════════════════════════
 // قواعد التحقق للبنود
@@ -332,6 +332,11 @@ router.post(
   validate,
   ctrl.createPurchase
 );
+
+// ═══════════════════════════════════════════════════════════════════════════
+// POST /returns/:id/submit 
+// ═══════════════════════════════════════════════════════════════════════════
+router.post('/:id/submit', authorize('invoices.create'), [param('id').isUUID()], validate, ctrl.submit);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // POST /returns/:id/confirm — تأكيد

@@ -11,7 +11,7 @@ const { body, param, query } = require('express-validator');
 
 router.use(authenticate, requireCompany);
 
-const STATUSES = ['draft', 'confirmed', 'invoiced', 'cancelled'];
+const STATUSES = ['draft', 'pending_approval', 'approved', 'rejected', 'returned_for_edit', 'confirmed', 'invoiced', 'cancelled'];
 
 const listRules = [
   query('status').optional().isIn(STATUSES),
@@ -266,6 +266,17 @@ router.post(
 );
 
 // ═══════════════════════════════════════════════════════════════════════════
+// POST /sales-orders/:id/submit
+// ═══════════════════════════════════════════════════════════════════════════
+router.post(
+  '/:id/submit',
+  authorize('sales_orders.create'),
+  [param('id').isUUID()],
+  validate,
+  ctrl.submit
+);
+
+// ═══════════════════════════════════════════════════════════════════════════
 // POST /sales-orders/:id/confirm
 // ═══════════════════════════════════════════════════════════════════════════
 /**
@@ -290,7 +301,10 @@ router.post(
 router.post(
   '/:id/confirm',
   authorize('sales_orders.confirm'),
-  [param('id').isUUID()],
+  [
+    param('id').isUUID(),
+    body('bank_account_id').optional({ nullable: true }).isUUID(),
+  ],
   validate,
   ctrl.confirm
 );

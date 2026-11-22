@@ -8,7 +8,8 @@ const {
   assertBalanced,
   verifyJournalEntry,
 } = require('./journalHelper');
-
+const approvalEngine = require('./approvals/approvalEngineService');
+const { setTenantContext } = require('./treasury/treasuryHelper');
 // ═══════════════════════════════════════════════════════════════
 // التحقق من السطور
 // ═══════════════════════════════════════════════════════════════
@@ -127,6 +128,59 @@ const create = async (companyId, userId, payload) => {
   }
 };
 
+
+const submit = async (companyId, userId, id) => {
+  const client = await pool.connect();
+  let approvalOutcome = null;
+  try {
+    await client.query('BEGIN');
+    await setTenantContext(client, companyId, userId);
+
+    const lockRes = await client.query(
+      `SELECT * FROM journal_entries WHERE id = $1 AND company_id = $2 FOR UPDATE`,
+      [id, companyId]
+    );
+    const entry = lockRes.rows[0];
+    if (!entry) throw new ApiError(404, 'Journal entry not found');
+    if (entry.status !== 'draft') {
+      throw new ApiError(400, 'Only draft journal entries can be submitted for approval');
+    }
+
+    const sumRes = await client.query(
+      `SELECT COALESCE(SUM(debit), 0)::numeric AS total_debit FROM journal_entry_lines WHERE journal_entry_id = $1`,
+      [id]
+    );
+    const amount = round2(sumRes.rows[0].total_debit);
+
+    approvalOutcome = await approvalEngine.submitDocument(
+      companyId,
+      userId,
+      {
+        document_type: 'journal_entry',
+        entity_table: 'journal_entries',
+        entity_id: entry.id,
+        document_number: entry.entry_number_display || String(entry.entry_number),
+        title: entry.description || `قيد يومية ${entry.entry_number_display || entry.entry_number}`,
+        amount,
+      },
+      client
+    );
+
+    const full = await JournalEntry.findById(companyId, id, client);
+    await client.query('COMMIT');
+    await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
+    return {
+      ...full,
+      auto_approved: approvalOutcome.auto_approved,
+      approval_request: approvalOutcome.request,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+};
 // ═══════════════════════════════════════════════════════════════
 // UPDATE (draft فقط)
 // ═══════════════════════════════════════════════════════════════
@@ -138,6 +192,15 @@ const update = async (companyId, id, payload) => {
     await client.query('BEGIN');
     transactionStarted = true;
 
+
+    const pendingAr = await client.query(
+      `SELECT 1 FROM approval_requests WHERE entity_table = 'journal_entries' AND entity_id = $1 AND status = 'pending' LIMIT 1`,
+      [id]
+    );
+    if (pendingAr.rowCount) {
+      throw new ApiError(400, 'لا يمكن تعديل أو حذف قيد قيد المراجعة في مركز الموافقات');
+    }
+    
     await validateLines(client, companyId, payload.lines);
 
     const result = await JournalEntry.update(client, companyId, id, {
@@ -199,6 +262,48 @@ const post = async (companyId, id, userId) => {
         400,
         `Invalid source_type: '${entry.source_type}'. Allowed: ${VALID_SOURCE_TYPES.join(', ')}`
       );
+    }
+
+    if (entry.source_type === 'manual') {
+      if (entry.approval_request_id) {
+        const arRes = await client.query(
+          `SELECT status FROM approval_requests WHERE id = $1 AND company_id = $2`,
+          [entry.approval_request_id, companyId]
+        );
+        const arStatus = arRes.rows[0]?.status;
+        if (arStatus && arStatus !== 'approved') {
+          throw new ApiError(400, `القيد اليدوي بانتظار الاعتماد في مركز الموافقات (الحالة: ${arStatus})`);
+        }
+      } else {
+        const sumRes = await client.query(
+          `SELECT COALESCE(SUM(debit), 0)::numeric AS total_debit FROM journal_entry_lines WHERE journal_entry_id = $1`,
+          [id]
+        );
+        const approvalOutcome = await approvalEngine.submitDocument(
+          companyId,
+          userId,
+          {
+            document_type: 'journal_entry',
+            entity_table: 'journal_entries',
+            entity_id: entry.id,
+            document_number: entry.entry_number_display || String(entry.entry_number),
+            title: entry.description || `قيد يومية ${entry.entry_number_display || entry.entry_number}`,
+            amount: round2(sumRes.rows[0].total_debit),
+          },
+          client
+        );
+        if (!approvalOutcome.auto_approved) {
+          await client.query('COMMIT');
+          transactionStarted = false;
+          await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
+          return {
+            id,
+            status: 'pending_approval',
+            pending_approval: true,
+            approval_request: approvalOutcome.request,
+          };
+        }
+      }
     }
 
     const posted = await JournalEntry.post(client, companyId, id, userId);
@@ -285,6 +390,14 @@ const remove = async (companyId, id) => {
       throw new ApiError(400, 'Only draft entries can be deleted');
     }
 
+    const pendingAr = await client.query(
+      `SELECT 1 FROM approval_requests WHERE entity_table = 'journal_entries' AND entity_id = $1 AND status = 'pending' LIMIT 1`,
+      [id]
+    );
+    if (pendingAr.rowCount) {
+      throw new ApiError(400, 'لا يمكن تعديل أو حذف قيد قيد المراجعة في مركز الموافقات');
+    }
+
     // ✅ حذف السطور صراحةً (في حال لا يوجد CASCADE)
     await client.query(
       `DELETE FROM journal_entry_lines WHERE journal_entry_id = $1`,
@@ -315,4 +428,4 @@ const remove = async (companyId, id) => {
   }
 };
 
-module.exports = { create, update, post, unpost, remove };
+module.exports = { create, update, post, unpost, remove , submit };

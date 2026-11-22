@@ -18,6 +18,7 @@ router.use(authenticate, requireCompany);
 const STATUSES = [
   'draft',
   'pending_approval',
+  'returned_for_edit',
   'approved',
   'rejected',
   'confirmed',
@@ -81,7 +82,7 @@ const listRules = [
   query('status').optional().isIn(STATUSES),
   query('supplier_id').optional().isUUID(),
   query('supplier_company_id').optional().isUUID(),
-  body('cash_register_id').optional({ nullable: true }).isUUID(),
+  query('cash_register_id').optional({ nullable: true }).isUUID(),
   query('date_from').optional().isISO8601(),
   query('date_to').optional().isISO8601(),
   query('payment_type').optional().isIn(PAYMENT_TYPES),
@@ -419,6 +420,17 @@ router.post(
   ],
   validate,
   ctrl.confirm
+);
+
+// ═══════════════════════════════════════════════════════════════════════════
+// POST /purchase-orders/:id/submit 
+// ═══════════════════════════════════════════════════════════════════════════
+router.post(
+  '/:id/submit',
+  authorize('purchase_orders.create'),
+  [param('id').isUUID()],
+  validate,
+  ctrl.submit
 );
 
 // ═══════════════════════════════════════════════════════════════════════════

@@ -37,14 +37,22 @@ const settingsService = require('./settingsService');
  * استثناء `invoice` لأنه يستخدم `invoice_prefix` (قسم الفواتير)
  */
 const PREFIX_KEY_MAP = {
-  invoice:           'invoice_prefix',
-  purchase_order:    'numbering_purchase_order_prefix',
-  sales_order:       'numbering_sales_order_prefix',
-  payment_receipt:   'numbering_payment_receipt_prefix',
-  payment_voucher:   'numbering_payment_voucher_prefix',
-  expense:           'numbering_expense_prefix',
-  return:            'numbering_return_prefix',
-  journal_entry:     'numbering_journal_prefix',
+  invoice:               'invoice_prefix',
+  purchase_order:        'numbering_purchase_order_prefix',
+  sales_order:           'numbering_sales_order_prefix',
+  payment_receipt:       'numbering_payment_receipt_prefix',
+  payment_voucher:       'numbering_payment_voucher_prefix',
+  expense:               'numbering_expense_prefix',
+  return:                'numbering_return_prefix',
+  journal_entry:         'numbering_journal_prefix',
+  cash_transfer:         'numbering_cash_transfer_prefix',
+  cash_shift:            'numbering_cash_shift_prefix',
+  bank_transaction:      'numbering_bank_transaction_prefix',
+  cheque:                'numbering_cheque_prefix',
+  bank_statement_import: 'numbering_bank_statement_import_prefix',
+  bank_reconciliation:   'numbering_bank_reconciliation_prefix',
+  approval_request:      'numbering_approval_request_prefix',
+custom_request:          'numbering_custom_request_prefix',
 };
 
 class NumberingService {

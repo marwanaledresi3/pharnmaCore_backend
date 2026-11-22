@@ -7,8 +7,19 @@ const branchRoutes = require('./branchRoutes');
 const b2bRoutes = require('./b2bRoutes');
 const postsRoutes = require('./postsRoutes');
 const unitsRoutes = require('./unitsRoutes');  
-
 const custodyRoutes = require('./custodyRoutes');
+
+router.use('/approval-workflows', require('./approvalWorkflowRoutes'));
+router.use('/approvals',          require('./approvalRoutes'));
+
+router.use('/cash-registers',       require('./cashRegistersRoutes'));
+router.use('/bank-accounts',        require('./bankAccountRoutes'));
+router.use('/cash-shifts',          require('./cashShiftRoutes'));
+router.use('/bank-transactions',    require('./bankTransactionRoutes'));
+router.use('/cheques',              require('./chequeRoutes'));
+router.use('/bank-reconciliations', require('./bankReconciliationRoutes'));
+router.use('/treasury-reports',     require('./treasuryReportRoutes'));
+
 router.use('/custodies', custodyRoutes);
 router.use('/fixed-assets', require('./fixedAssetRoutes'));
 

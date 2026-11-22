@@ -65,6 +65,11 @@ const confirm = asyncHandler(async (req, res) => {
   }
 });
 
+const submit = asyncHandler(async (req, res) => {
+  const result = await service.submit(req.user.company_id, req.user.id, req.params.id);
+  res.json({ success: true, data: result });
+});
+
 const cancel = asyncHandler(async (req, res) => {
   // نمرّر userId للتوثيق (مستقبلاً قد ننشئ سجل تدقيق)
   const result = await service.cancel(req.user.company_id, req.user.id, req.params.id);
@@ -114,6 +119,7 @@ const reject = asyncHandler(async (req, res) => {
     data: result,
   });
 });
+
 const previewByToken = asyncHandler(async (req, res) => {
   const data = await service.previewByToken(req.query.token);
   if (!data) throw new ApiError(404, 'Delivery token not found or expired');
@@ -136,6 +142,7 @@ module.exports = {
   getOne,
   create,
   confirm,
+  submit,
   cancel,
   getIncoming,
   approve,

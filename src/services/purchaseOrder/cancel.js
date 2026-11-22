@@ -12,6 +12,7 @@ const ReservationService = require('../reservationService');
  * الحالات المسموح إلغاؤها:
  * - draft
  * - pending_approval
+ * - returned_for_edit
  * - approved (محلي أو شبكي)
  *
  * التدفق:
@@ -20,19 +21,21 @@ const ReservationService = require('../reservationService');
  * 3) عكس/حذف القيد (إن وُجد)
  *    - posted  → إنشاء قيد عكسي + ترحيله
  *    - draft   → حذف القيد الأصلي
- * 4) تحديث الحالة → cancelled
- * 5) إلغاء QR
- * 6) COMMIT
- * 7) إشعار المورد (best effort)
+ * 4) إغلاق طلب الموافقة المرتبط (إن وُجد)
+ * 5) تحديث الحالة → cancelled
+ * 6) إلغاء QR
+ * 7) COMMIT
+ * 8) إشعار المورد (best effort)
  */
 async function cancel(companyId, userId, orderId) {
   const client = await pool.connect();
+  let transactionStarted = false;
   let orderRef = null;
   let supplierCompanyId = null;
-  let cancelled = null;
 
   try {
     await client.query('BEGIN');
+    transactionStarted = true;
 
     // ═══ 1) قفل الطلب ═══
     const r = await client.query(
@@ -47,7 +50,7 @@ async function cancel(companyId, userId, orderId) {
     supplierCompanyId = order.supplier_company_id;
 
     // ═══ 2) الحالات المسموح إلغاؤها ═══
-    const cancellable = ['draft', 'pending_approval', 'approved'].includes(order.status);
+    const cancellable = ['draft', 'pending_approval', 'returned_for_edit', 'approved'].includes(order.status);
 
     if (!cancellable) {
       throw new ApiError(400, `Order with status '${order.status}' cannot be cancelled`);
@@ -72,32 +75,49 @@ async function cancel(companyId, userId, orderId) {
       });
     }
 
-    // ═══ 5) تحديث الحالة ═══
-    const upd = await client.query(
+    // ═══ 5) إغلاق طلب الموافقة المرتبط (إن وُجد) ═══
+    if (order.approval_request_id) {
+      await client.query(
+        `UPDATE approval_request_steps SET status = 'cancelled', is_active_step = FALSE
+         WHERE request_id = $1 AND status IN ('pending', 'waiting')`,
+        [order.approval_request_id]
+      );
+      await client.query(
+        `UPDATE approval_requests SET status = 'cancelled', final_decision_by = $1, final_decision_at = NOW()
+         WHERE id = $2 AND status IN ('pending', 'returned_for_edit')`,
+        [userId, order.approval_request_id]
+      );
+    }
+
+    // ═══ 6) تحديث الحالة ═══
+    await client.query(
       `UPDATE purchase_orders SET
          status = 'cancelled',
          updated_at = NOW()
-       WHERE id = $1
-       RETURNING id, order_number, status, company_id, supplier_company_id`,
+       WHERE id = $1`,
       [orderId]
     );
-    cancelled = upd.rows[0];
 
-    // ═══ 6) إلغاء QR ═══
+    // ═══ 7) إلغاء QR ═══
     await QRService.revokeForOrder(client, orderId, {
       userId,
       reason: 'تم إلغاء الطلب',
     });
 
     await client.query('COMMIT');
+    transactionStarted = false;
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (_) {}
+    }
     throw err;
   } finally {
     client.release();
   }
 
-  // ═══ 7) إشعار المورد (best effort) ═══
+  // ═══ 8) إشعار المورد (best effort) ═══
   if (supplierCompanyId && orderRef) {
     try {
       const notifyClient = await pool.connect();

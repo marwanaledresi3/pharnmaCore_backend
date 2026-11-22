@@ -38,17 +38,28 @@ const cancel = async (companyId, userId, returnId) => {
     }
 
     // ═══ 3) draft: تحديث الحالة فقط ═══
-    if (returnData.status === 'draft') {
+    if (returnData.approval_request_id) {
+      await client.query(
+        `UPDATE approval_request_steps SET status = 'cancelled', is_active_step = FALSE
+         WHERE request_id = $1 AND status IN ('pending', 'waiting')`,
+        [returnData.approval_request_id]
+      );
+      await client.query(
+        `UPDATE approval_requests SET status = 'cancelled', final_decision_by = $1, final_decision_at = NOW()
+         WHERE id = $2 AND status IN ('pending', 'returned_for_edit')`,
+        [userId, returnData.approval_request_id]
+      );
+    }
+
+    if (['draft', 'pending_approval', 'returned_for_edit', 'approved', 'rejected'].includes(returnData.status)) {
       const upd = await client.query(
         `UPDATE returns
          SET status = 'cancelled', updated_at = NOW()
-         WHERE id = $1 AND company_id = $2 AND status = 'draft'
+         WHERE id = $1 AND company_id = $2
          RETURNING id`,
         [returnId, companyId]
       );
-      if (!upd.rowCount) {
-        throw new ApiError(409, 'فشل الإلغاء — قد يكون معدّلاً من عملية أخرى');
-      }
+      if (!upd.rowCount) throw new ApiError(409, 'فشل الإلغاء');
       await client.query('COMMIT');
       transactionStarted = false;
       return { id: returnId, status: 'cancelled' };

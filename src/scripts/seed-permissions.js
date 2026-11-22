@@ -356,6 +356,8 @@ const PERMISSIONS = [
   ...require('../data/hrPermissions'),
   ...require('../data/fixedAssetsPermissions'),
   ...require('../data/custodyPermissions'),
+   ...require('../data/treasuryPermissions'),
+   ...require('../data/approvalPermissions'),
 ];
   
 
