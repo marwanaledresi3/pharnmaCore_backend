@@ -48,6 +48,35 @@ class Role {
     );
     return r.rows[0];
   }
+  /**
+ * يبحث عن دور بالاسم داخل الشركة، ويُنشئه إن لم يوجد.
+ * idempotentة بفضل unique constraint (company_id, name).
+ */
+static async findOrCreate(client, companyId, { name, description, is_system = false }) {
+  // محاولة القراءة أولاً (أسرع في الحالة الشائعة: الدور موجود)
+  const existing = await client.query(
+    `SELECT id, name, description, is_system, created_at
+     FROM roles WHERE company_id = $1 AND name = $2`,
+    [companyId, name]
+  );
+  if (existing.rowCount) return existing.rows[0];
+
+  // غير موجود — أنشئه
+  try {
+    return await this.create(client, companyId, { name, description, is_system });
+  } catch (err) {
+    // race condition: قد يكون أُنشئ بين SELECT و INSERT
+    if (err.code === '23505') {
+      const retry = await client.query(
+        `SELECT id, name, description, is_system, created_at
+         FROM roles WHERE company_id = $1 AND name = $2`,
+        [companyId, name]
+      );
+      if (retry.rowCount) return retry.rows[0];
+    }
+    throw err;
+  }
+}
 
   static async update(companyId, id, payload) {
     const allowed = ['name', 'description'];

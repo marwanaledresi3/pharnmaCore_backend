@@ -72,6 +72,15 @@ router.get(
   ctrl.getOne
 );
 
+
+router.post(
+  '/:id/generate-periods',
+  authorize('fiscal_periods.manage'),
+  [param('id').isUUID()],
+  validate,
+  ctrl.generatePeriods
+);
+
 router.post(
   '/',
   authorize('fiscal_periods.manage'),

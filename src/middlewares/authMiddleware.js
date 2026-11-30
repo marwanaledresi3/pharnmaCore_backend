@@ -6,17 +6,69 @@ const User = require('../models/User');
 const { pool } = require('../config/pool');
 
 // ═══════════════════════════════════════════════════════════════
-// AUTHENTICATE
+// PROVISIONING GUARD — إعدادات
+// ═══════════════════════════════════════════════════════════════
+
+/**
+ * المسارات المسموحة أثناء provisioning.
+ * تُطابَق بـ req.method + req.originalUrl (بدون query string).
+ *
+ * ⚠️ أي مسار جديد يُضاف هنا يجب أن يكون:
+ *   - آمناً للوصول قبل اكتمال التهيئة
+ *   - لا يعتمد على بيانات لم تُنشأ بعد (أدوار، دليل حسابات، ...)
+ */
+const PROVISIONING_ALLOWED_ROUTES = [
+  // حالة التهيئة
+  { method: 'GET',  pattern: /^\/api\/v1\/provisioning\/[^/]+\/status$/ },
+  // إعادة المحاولة (للمالك بعد فشل نهائي)
+  { method: 'POST', pattern: /^\/api\/v1\/provisioning\/[^/]+\/retry$/ },
+  // تحديث الـ token بعد اكتمال التهيئة
+  { method: 'POST', pattern: /^\/api\/v1\/auth\/refresh-provisioning-token$/ },
+  // تسجيل الخروج
+  { method: 'POST', pattern: /^\/api\/v1\/auth\/logout$/ },
+  // معلومات المستخدم (نسخة مختصرة)
+  { method: 'GET',  pattern: /^\/api\/v1\/auth\/me$/ },
+];
+
+/**
+ * هل المسار الحالي مسموح أثناء provisioning؟
+ */
+const isProvisioningAllowed = (req) => {
+  const url = req.originalUrl.split('?')[0];
+  return PROVISIONING_ALLOWED_ROUTES.some(
+    (r) => r.method === req.method && r.pattern.test(url)
+  );
+};
+
+/**
+ * يقرأ provisioning_status من DB.
+ * - null → شركة قديمة بلا مهمة (نعتبرها مكتملة)
+ * - 'pending'/'processing'/'failed' → محجوبة
+ * - 'completed' → مسموح
+ */
+const getProvisioningStatus = async (companyId) => {
+  if (!companyId) return null;
+  const r = await pool.query(
+    `SELECT status FROM company_provisioning_jobs
+     WHERE company_id = $1 AND job_type = 'initial_bootstrap'
+     LIMIT 1`,
+    [companyId]
+  );
+  return r.rowCount ? r.rows[0].status : null;
+};
+
+// ═══════════════════════════════════════════════════════════════
+// AUTHENTICATE (مع provisioningGuard مدمج)
 // ═══════════════════════════════════════════════════════════════
 
 /**
  * يتحقق من JWT ويُحمّل:
  *   - req.user = بيانات المستخدم + roles + permissions
+ *   - req.user._token_scope = 'full' | 'provisioning'
  *   - req.user.employee_id = (إن كان مرتبطاً بموظف نشط)
  *
- * ⚠️ employee_id يُستخدم في:
- *   - تقييد الموظف ببياناته فقط (LeaveRequest, Attendance, Payroll)
- *   - عرض قسيمة الراتب الخاصة بالموظف
+ * ⚠️ يمنع الوصول لمسارات ERP إذا كانت الشركة قيد التجهيز
+ *    (ما عدا المسارات في PROVISIONING_ALLOWED_ROUTES).
  */
 const authenticate = asyncHandler(async (req, res, next) => {
   const header = req.headers.authorization;
@@ -36,8 +88,26 @@ const authenticate = asyncHandler(async (req, res, next) => {
   if (!user) throw new ApiError(401, 'User not found');
   if (!user.is_active) throw new ApiError(403, 'User is inactive');
 
-  // ⬇️ إضافة employee_id (إن وُجد)
-  // نُجري الاستعلام فقط إذا كان للمستخدم company_id
+  // ⬇️ 1) تمييز provisioning token من full token
+  user._token_scope = payload.scope || 'full';
+
+  // ⬇️ 2) فحص حالة التهيئة (إلا للمسارات المسموحة)
+    if (user.company_id && !isProvisioningAllowed(req)) {
+    const provStatus = await getProvisioningStatus(user.company_id);
+    if (provStatus !== null && provStatus !== 'completed') {
+      throw new ApiError(
+        403,
+        'الشركة قيد التجهيز — لا يمكن الوصول لهذا المسار بعد',
+        {
+          code: 'PROVISIONING_IN_PROGRESS',
+          provisioning_status: provStatus,
+        }
+      );
+    }
+  
+  }
+
+  // ⬇️ 3) إضافة employee_id (إن وُجد)
   if (user.company_id) {
     try {
       const { rows } = await pool.query(
@@ -105,7 +175,7 @@ const requireExternal = (req, res, next) => {
 };
 
 // ═══════════════════════════════════════════════════════════════
-// 🆕 REQUIRE EMPLOYEE
+// REQUIRE EMPLOYEE
 // ═══════════════════════════════════════════════════════════════
 
 /**
@@ -123,7 +193,7 @@ const requireEmployee = (req, res, next) => {
 };
 
 // ═══════════════════════════════════════════════════════════════
-// 🆕 IS EMPLOYEE (مقيّد)
+// IS EMPLOYEE (مقيّد)
 // ═══════════════════════════════════════════════════════════════
 
 /**
@@ -154,6 +224,10 @@ module.exports = {
   authorize,
   requireInternal,
   requireExternal,
-  requireEmployee,       // 🆕
-  isRestrictedToOwn,     // 🆕
+  requireEmployee,
+  isRestrictedToOwn,
+  // تصدير للمساعدة في الاختبار والـ routes
+  isProvisioningAllowed,
+  getProvisioningStatus,
+  PROVISIONING_ALLOWED_ROUTES,
 };

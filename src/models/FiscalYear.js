@@ -292,7 +292,7 @@ class FiscalYear {
    * تحديث حالة فترة محاسبية (open / locked / closed)
    */
   static async transitionPeriodStatus(companyId, periodId, nextStatus, actorId = null, client = pool) {
-    const isClosingOrLocking = nextStatus === 'closed' || nextStatus === 'locked';
+    const isClosing = nextStatus === 'closed';
     const { rows } = await client.query(
       `UPDATE accounting_periods
           SET status = $3,
@@ -301,7 +301,7 @@ class FiscalYear {
               updated_at = NOW()
         WHERE id = $1 AND company_id = $2
         RETURNING *`,
-      [periodId, companyId, nextStatus, isClosingOrLocking, isClosingOrLocking ? actorId : null]
+      [periodId, companyId, nextStatus, isClosing, isClosing ? actorId : null]
     );
     return rows[0] || null;
   }

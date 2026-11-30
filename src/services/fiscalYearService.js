@@ -287,6 +287,72 @@ async function addPeriods(companyId, userId, fiscalYearId, rawPeriods = []) {
 }
 
 // ═══════════════════════════════════════════════════════════════
+// توليد الفترات الشهرية لسنة مالية موجودة
+// يرفض التوليد إذا كانت هناك أي فترات موجودة مسبقاً
+// ═══════════════════════════════════════════════════════════════
+async function generatePeriods(companyId, userId, fiscalYearId) {
+  return runInTenantTx(companyId, userId, async (client) => {
+    // قفل السنة لمنع عمليتي توليد متزامنتين
+    const year = await FiscalYear.lockById(
+      companyId,
+      fiscalYearId,
+      client
+    );
+
+    if (!year) {
+      throw new ApiError(404, 'السنة المالية غير موجودة');
+    }
+
+    if (year.status === 'closed') {
+      throw new ApiError(
+        400,
+        'لا يمكن توليد فترات لسنة مالية مغلقة'
+      );
+    }
+
+    // التأكد من عدم وجود أي فترات سابقة
+    const existingPeriods = await FiscalYear.listPeriods(
+      companyId,
+      fiscalYearId,
+      client
+    );
+
+    if (existingPeriods.length > 0) {
+      throw new ApiError(
+        409,
+        'لا يمكن توليد الفترات؛ السنة المالية تحتوي بالفعل على فترات محاسبية'
+      );
+    }
+
+    // التوليد وفق تاريخ بداية ونهاية السنة
+    const monthlyPeriods = buildMonthlyPeriods(
+      year.start_date,
+      year.end_date
+    );
+
+    if (monthlyPeriods.length === 0) {
+      throw new ApiError(
+        400,
+        'تعذر توليد الفترات المحاسبية لهذه السنة'
+      );
+    }
+
+    await FiscalYear.createPeriods(
+      companyId,
+      fiscalYearId,
+      monthlyPeriods,
+      client
+    );
+
+    return FiscalYear.findYearById(
+      companyId,
+      fiscalYearId,
+      client
+    );
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════
 // قفل/فتح فترة — open ↔ locked فقط (transitionPeriodStatus)
 // ═══════════════════════════════════════════════════════════════
 async function setPeriodStatus(companyId, userId, periodId, nextStatus) {
@@ -464,6 +530,7 @@ module.exports = {
   updateFiscalYear,
   // فترات
   addPeriods,
+  generatePeriods,
   setPeriodStatus,        // open/locked فقط
   setPeriodLockState,     // alias
   closePeriod,            // الإغلاق الحقيقي (fn_close_accounting_period)

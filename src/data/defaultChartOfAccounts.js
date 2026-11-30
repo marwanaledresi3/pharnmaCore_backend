@@ -29,10 +29,10 @@ module.exports = [
   { code: '1212', name: 'السيارات ووسائل النقل',          type: 'asset',   parent: '1200' },
   { code: '1213', name: 'الأثاث والتجهيزات المكتبية',     type: 'asset',   parent: '1200' },
   { code: '1214', name: 'أجهزة الحاسوب والبرمجيات',       type: 'asset',   parent: '1200' },
-  { code: '1220', name: 'مجمع الإهلاك',                    type: 'asset',   parent: '1200' },
+  { code: '1220', name: 'مجمع إهلاك الأثاث والمعدات',  type: 'asset',     parent: '1200' },
   { code: '1221', name: 'مجمع إهلاك الأصول الثابتة',      type: 'asset',   parent: '1220' },
 
-  { code: '4120', name: 'أرباح بيع الأصول الثابتة',        type: 'revenue', parent: '4100' },
+  
 
   { code: '5181', name: 'خسائر بيع/استبعاد الأصول الثابتة', type: 'expense', parent: '5000' },
   { code: '5250', name: 'مصروف إهلاك الأصول الثابتة',     type: 'expense', parent: '5000' },
@@ -41,9 +41,8 @@ module.exports = [
   { code: '1151', name: 'ذمم الموظفين - سلف',          type: 'asset',     parent: '1100' },
   { code: '1152', name: 'ذمم الموظفين - قروض',         type: 'asset',     parent: '1100' },
 
-  { code: '1200', name: 'الأصول الثابتة',             type: 'asset',     parent: '1000' },
   { code: '1210', name: 'الأثاث والمعدات',            type: 'asset',     parent: '1200' },
-  { code: '1220', name: 'مجمع إهلاك الأثاث والمعدات',  type: 'asset',     parent: '1200' },
+  
 
   // ═══════════════════════════════════════════════════════════
   // LIABILITIES (الخصوم)
@@ -73,7 +72,7 @@ module.exports = [
   { code: '4100', name: 'إيرادات المبيعات',          type: 'revenue',   parent: '4000' },
   { code: '4200', name: 'إيرادات الخدمات',           type: 'revenue',   parent: '4000' },
   { code: '4900', name: 'خصم المبيعات',              type: 'revenue',   parent: '4000' },
-
+{ code: '4120', name: 'أرباح بيع الأصول الثابتة',        type: 'revenue', parent: '4100' },
   // ═══════════════════════════════════════════════════════════
   // EXPENSE (المصروفات)
   // ═══════════════════════════════════════════════════════════

@@ -92,6 +92,25 @@ try {
 
   console.log('✅ [APP] Error handlers initialized');
 
+
+  // ═══════════════════════════════════════════════════════
+  // 9) Provisioning Worker (Background Job)
+  // ═══════════════════════════════════════════════════════
+
+  // ابدأ الـ Worker فقط إذا لم يُعطَّل صراحةً
+  if (process.env.ENABLE_PROVISIONING_WORKER !== 'false') {
+    try {
+      const provisioningWorker = require('./workers/companyProvisioningWorker');
+      provisioningWorker.start();
+      console.log('✅ [APP] Provisioning worker started');
+    } catch (workerErr) {
+      console.error('⚠️ [APP] Failed to start provisioning worker:', workerErr.message);
+      // لا نُسقط التطبيق — الـ API يجب أن يعمل حتى لو فشل الـ Worker
+    }
+  } else {
+    console.log('ℹ️ [APP] Provisioning worker disabled (ENABLE_PROVISIONING_WORKER=false)');
+  }
+
   // ═══════════════════════════════════════════════════════
   // Application Ready
   // ═══════════════════════════════════════════════════════
@@ -122,3 +141,19 @@ try {
 }
 
 module.exports = app;
+
+// ═══════════════════════════════════════════════════════
+// 10) Graceful Shutdown
+// ═══════════════════════════════════════════════════════
+
+const shutdown = async (signal) => {
+  console.log(`\n[APP] ${signal} received — shutting down gracefully...`);
+  try {
+    const provisioningWorker = require('./workers/companyProvisioningWorker');
+    await provisioningWorker.stop();
+  } catch (_) { /* ignore */ }
+  process.exit(0);
+};
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT',  () => shutdown('SIGINT'));

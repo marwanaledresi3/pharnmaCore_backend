@@ -57,6 +57,21 @@ const addPeriods = asyncHandler(async (req, res) => {
   res.status(201).json({ success: true, data });
 });
 
+
+const generatePeriods = asyncHandler(async (req, res) => {
+  const result = await service.generatePeriods(
+    req.company_id,
+    req.user.id,
+    req.params.id
+  );
+
+  res.status(201).json({
+    success: true,
+    message: 'تم توليد الفترات المحاسبية بنجاح',
+    data: result,
+  });
+});
+
 const setPeriodStatus = asyncHandler(async (req, res) => {
   const nextStatus = req.body?.status;
   const data = await service.setPeriodStatus(
@@ -140,6 +155,7 @@ module.exports = {
   create,
   update,
   addPeriods,
+  generatePeriods,
   setPeriodStatus,
   setPeriodLockState,
   closePeriod,

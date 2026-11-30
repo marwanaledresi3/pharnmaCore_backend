@@ -195,8 +195,8 @@ async function create(companyId, userId, payload) {
     await client.query('COMMIT');
     return full;
   } catch (err) {
-    console.log(' err',err);
-    console.log(' companyId',companyId);
+    // console.log(' err',err);
+    // console.log(' companyId',companyId);
     await client.query('ROLLBACK');
     throw mapPgProjectError(err);
   } finally {

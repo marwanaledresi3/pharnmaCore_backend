@@ -279,6 +279,31 @@ numbering_bom_prefix:               { type: 'string', maxLength: 10 },
   alerts_budget_warning_percent:             { type: 'number', min: 1, max: 100 },
   alerts_contract_expiry_days:               { type: 'number', min: 1, max: 365 },
   alerts_billing_due_days_ahead:             { type: 'number', min: 0, max: 365 },
+
+  // ── Projects Numbering (تصحيح التعريف الحالي) ──
+  numbering_project_prefix:           { type: 'string', maxLength: 10 },
+  numbering_variation_order_prefix:   { type: 'string', maxLength: 10 },
+  numbering_progress_claim_prefix:    { type: 'string', maxLength: 10 },
+  numbering_sub_contract_prefix:      { type: 'string', maxLength: 10 },
+  numbering_sub_bill_prefix:          { type: 'string', maxLength: 10 },
+  numbering_project_mat_issue_prefix: { type: 'string', maxLength: 10 },
+
+  // ── Business Profile & Onboarding Derived Settings ──
+  business_operation_model:       { type: 'string', enum: ['b2b', 'b2c', 'mixed'] },
+  business_offering_type:         { type: 'string', enum: ['goods', 'services', 'manufactured_goods', 'hybrid'] },
+  pricing_default_policy:         { type: 'string', enum: ['fixed', 'auto_markup'] },
+  tax_enabled:                    { type: 'boolean' },
+  inventory_enabled:              { type: 'boolean' },
+  inventory_track_batches:        { type: 'boolean' },
+  inventory_track_expiry:         { type: 'boolean' },
+  global_catalog_enabled:         { type: 'boolean' },
+  multi_currency_enabled:         { type: 'boolean' },
+  po_approval_required:           { type: 'boolean' },
+  mfg_mode:                       { type: 'string', enum: ['none', 'simple_assembly', 'full_mfg'] },
+  mfg_qc_required:                { type: 'boolean' },
+  projects_mode:                  { type: 'string', enum: ['none', 'contracting_boq', 'internal_projects'] },
+  projects_default_retention_pct: { type: 'number', min: 0, max: 100 },
+  sales_delivery_notes_enabled:   { type: 'boolean' },
   
 };
 
