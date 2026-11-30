@@ -18,6 +18,46 @@ async function setAuditContext(client, companyId, userId) {
   }
 }
 
+async function assertCostCenterValid(client, companyId, costCenterId) {
+  if (!costCenterId) return;
+
+  const res = await client.query(
+    `SELECT id, is_active
+       FROM cost_centers
+      WHERE id = $1 AND company_id = $2
+      LIMIT 1`,
+    [costCenterId, companyId]
+  );
+
+  if (!res.rowCount) {
+    throw new ApiError(400, 'مركز التكلفة (cost_center_id) غير موجود في هذه الشركة');
+  }
+  if (res.rows[0].is_active === false) {
+    throw new ApiError(400, 'مركز التكلفة (cost_center_id) غير نشط');
+  }
+}
+
+async function assertPeriodOpen(client, companyId, entryDate) {
+  if (!entryDate) return;
+
+  const res = await client.query(
+    `SELECT id, name, status
+       FROM accounting_periods
+      WHERE company_id = $1
+        AND $2::date BETWEEN start_date AND end_date
+      LIMIT 1`,
+    [companyId, entryDate]
+  );
+
+  const period = res.rows[0];
+  if (period && ['locked', 'closed'].includes(period.status)) {
+    throw new ApiError(
+      400,
+      `لا يمكن ترحيل قيد استبعاد الأصل في فترة مالية ${period.status} (${period.name})`
+    );
+  }
+}
+
 /**
  * استبعاد أو بيع أصل ثابت وتوليد القيد المحاسبي:
  * - المدين:
@@ -32,6 +72,7 @@ const disposeAsset = async (companyId, userId, assetId, payload) => {
   const {
     disposal_date,
     disposal_type = 'sale', // sale | scrap | write_off | donation
+    cost_center_id = undefined,
     proceeds_amount = 0,
     proceeds_account_id = null,
     reason = null,
@@ -54,6 +95,14 @@ const disposeAsset = async (companyId, userId, assetId, payload) => {
     transactionStarted = true;
     await setAuditContext(client, companyId, userId);
 
+    if (auto_post) {
+      await assertPeriodOpen(client, companyId, dDate);
+    }
+
+    if (cost_center_id !== undefined && cost_center_id !== null) {
+      await assertCostCenterValid(client, companyId, cost_center_id);
+    }
+
     const lockRes = await client.query(
       `SELECT
          fa.*,
@@ -68,7 +117,7 @@ const disposeAsset = async (companyId, userId, assetId, payload) => {
 
     const asset = lockRes.rows[0];
     if (!asset) throw new ApiError(404, 'الأصل الثابت غير موجود');
-    if (asset.status === 'disposed') {
+    if (['disposed', 'sold', 'written_off'].includes(asset.status)) {
       throw new ApiError(400, 'الأصل مستبعد مسبقاً');
     }
 
@@ -85,6 +134,8 @@ const disposeAsset = async (companyId, userId, assetId, payload) => {
 
     const assetAccountId = asset.asset_account_id || accMap['1200'];
     const accumAccountId = asset.accumulated_depreciation_account_id || accMap['1221'];
+    const effectiveCostCenterId =
+      cost_center_id !== undefined ? cost_center_id : (asset.cost_center_id || null);
 
     const cost = round2(asset.purchase_cost || 0);
     const accum = round2(asset.accumulated_depreciation || 0);
@@ -96,6 +147,7 @@ const disposeAsset = async (companyId, userId, assetId, payload) => {
     if (proceeds > 0) {
       lines.push({
         account_id: proceeds_account_id,
+        cost_center_id: effectiveCostCenterId,
         debit: proceeds,
         credit: 0,
         description: `عائد بيع/استبعاد أصل ${asset.asset_number}`,
@@ -105,6 +157,7 @@ const disposeAsset = async (companyId, userId, assetId, payload) => {
     if (accum > 0) {
       lines.push({
         account_id: accumAccountId,
+        cost_center_id: effectiveCostCenterId,
         debit: accum,
         credit: 0,
         description: `إقفال مجمع إهلاك أصل ${asset.asset_number}`,
@@ -114,6 +167,7 @@ const disposeAsset = async (companyId, userId, assetId, payload) => {
     if (gainOrLoss < -0.005) {
       lines.push({
         account_id: accMap['5181'],
+        cost_center_id: effectiveCostCenterId,
         debit: round2(Math.abs(gainOrLoss)),
         credit: 0,
         description: `خسارة استبعاد/بيع أصل ${asset.asset_number}`,
@@ -122,6 +176,7 @@ const disposeAsset = async (companyId, userId, assetId, payload) => {
 
     lines.push({
       account_id: assetAccountId,
+      cost_center_id: effectiveCostCenterId,
       debit: 0,
       credit: cost,
       description: `استبعاد تكلفة أصل ثابت ${asset.asset_number} (${asset.name})`,
@@ -130,6 +185,7 @@ const disposeAsset = async (companyId, userId, assetId, payload) => {
     if (gainOrLoss > 0.005) {
       lines.push({
         account_id: accMap['4120'],
+        cost_center_id: effectiveCostCenterId,
         debit: 0,
         credit: gainOrLoss,
         description: `ربح بيع أصل ثابت ${asset.asset_number}`,
@@ -232,6 +288,7 @@ const listDisposals = async (companyId, { asset_id, date_from, date_to } = {}) =
        ad.*,
        fa.asset_number,
        fa.name AS asset_name,
+       fa.cost_center_id,
        je.entry_number_display AS journal_entry_number
      FROM asset_disposals ad
      JOIN fixed_assets fa ON fa.id = ad.asset_id

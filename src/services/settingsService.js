@@ -243,6 +243,43 @@ const SETTINGS_SCHEMA = {
   approvals_enabled:                 { type: 'boolean' },
 numbering_approval_request_prefix: { type: 'string', maxLength: 10 },
 numbering_custom_request_prefix:   { type: 'string', maxLength: 10 },
+
+numbering_bom_prefix:               { type: 'string', maxLength: 10 },
+  numbering_production_order_prefix:  { type: 'string', maxLength: 10 },
+  numbering_consumption_prefix:       { type: 'string', maxLength: 10 },
+  numbering_production_output_prefix: { type: 'string', maxLength: 10 },
+  numbering_qc_prefix:                { type: 'string', maxLength: 10 },
+
+  // ── Services & Work Orders ──
+  numbering_service_contract_prefix:  { type: 'string', maxLength: 10 },
+  numbering_work_order_prefix:        { type: 'string', maxLength: 10 },
+
+  project:           'numbering_project_prefix',
+  variation_order:   'numbering_variation_order_prefix',
+  progress_claim:    'numbering_progress_claim_prefix',
+  sub_contract:      'numbering_sub_contract_prefix',
+  sub_bill:          'numbering_sub_bill_prefix',
+  project_mat_issue: 'numbering_project_mat_issue_prefix',
+
+  modules_allow_self_toggle:                 { type: 'boolean' },
+  modules_auto_enable_dependencies:          { type: 'boolean' },
+  modules_hide_disabled_in_sidebar:          { type: 'boolean' },
+  ui_theme_mode:                             { type: 'string', enum: ['light', 'dark', 'system'] },
+  ui_brand_primary_color:                    { type: 'string', maxLength: 30 },
+  ui_table_density:                          { type: 'string', enum: ['compact', 'comfortable', 'spacious'] },
+  ui_enable_command_palette:                 { type: 'boolean' },
+  ui_enable_keyboard_shortcuts:              { type: 'boolean' },
+  ui_show_inline_accounting_hints:           { type: 'boolean' },
+  ui_dashboard_auto_refresh_sec:             { type: 'number', min: 0, max: 3600 },
+  accounting_cost_center_required_on_expenses: { type: 'boolean' },
+  accounting_cost_center_required_on_pl:     { type: 'boolean' },
+  accounting_block_posting_closed_period:    { type: 'boolean' },
+  governance_notify_owner_sensitive_actions: { type: 'boolean' },
+  governance_require_cancel_reason:          { type: 'boolean' },
+  alerts_budget_warning_percent:             { type: 'number', min: 1, max: 100 },
+  alerts_contract_expiry_days:               { type: 'number', min: 1, max: 365 },
+  alerts_billing_due_days_ahead:             { type: 'number', min: 0, max: 365 },
+  
 };
 
 // ═══════════════════════════════════════════════════════════════════════════

@@ -36,7 +36,6 @@ const create = async (companyId, userId, payload) => {
     throw new ApiError(400, 'payment_type must be cash, credit, or partial');
   }
 
-  // عند الدفع النقدي أو الجزئي، الافتراضي لـ payment_method هو 'cash' ما لم يُحدد غيره
   const paymentMethod =
     payload.payment_method || (paymentType !== 'credit' ? 'cash' : null);
 
@@ -74,6 +73,17 @@ const create = async (companyId, userId, payload) => {
     );
     if (!cur.rowCount) throw new ApiError(400, 'Currency not found');
 
+    let orderProjectId = payload.project_id || null;
+    if (orderProjectId) {
+      const proj = await client.query(
+        `SELECT id FROM projects WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
+        [orderProjectId, companyId]
+      );
+      if (!proj.rowCount) {
+        throw new ApiError(400, 'Project not found or inactive');
+      }
+    }
+
     let orderWarehouseId = payload.warehouse_id || null;
     if (orderWarehouseId) {
       const wh = await client.query(
@@ -86,7 +96,6 @@ const create = async (companyId, userId, payload) => {
       }
     }
 
-    // ✅ تحديد الصندوق النقدي إذا كان هناك مبلغ مقبوض نقداً
     let orderCashRegisterId = null;
     if (paymentType !== 'credit' && paymentMethod === 'cash') {
       const register = await CashRegister.resolveAccount(client, companyId, {
@@ -124,16 +133,16 @@ const create = async (companyId, userId, payload) => {
 
     const orderRes = await client.query(
       `INSERT INTO sales_orders
-         (company_id, order_number, customer_id, order_date, currency_id, exchange_rate,
+         (company_id, order_number, customer_id, project_id, order_date, currency_id, exchange_rate,
           subtotal, tax_total, total, status, created_by, warehouse_id, cash_register_id,
           payment_type, payment_method, payment_terms_days, paid_amount, discount_rate)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'draft', $10, $11, $12,
-               $13, $14, $15, $16, $17)
-       RETURNING id, order_number, status, subtotal, tax_total, total,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'draft', $11, $12, $13,
+               $14, $15, $16, $17, $18)
+       RETURNING id, order_number, project_id, status, subtotal, tax_total, total,
                  warehouse_id, cash_register_id,
                  payment_type, payment_method, payment_terms_days, paid_amount, discount_rate`,
       [
-        companyId, number, payload.customer_id,
+        companyId, number, payload.customer_id, orderProjectId,
         payload.order_date || new Date().toISOString().slice(0, 10),
         payload.currency_id, exchangeRate,
         totals.subtotal, totals.tax_total, totals.total, userId,
@@ -164,6 +173,7 @@ const create = async (companyId, userId, payload) => {
     return {
       ...order,
       items: totals.enrichedItems,
+      project_id: orderProjectId,
       warehouse_id: orderWarehouseId,
       cash_register_id: orderCashRegisterId,
     };
@@ -175,9 +185,6 @@ const create = async (companyId, userId, payload) => {
   }
 };
 
-/* ============================================================
- * تأكيد طلب بيع
- * ============================================================ */
 /* ============================================================
  * تأكيد طلب بيع (مرتبط بالصناديق والورديات والحسابات البنكية)
  * ============================================================ */
@@ -348,6 +355,7 @@ const confirm = async (companyId, userId, orderId, userBranchId = null, bankAcco
 
     const entry = await JournalEntry.create(client, companyId, {
       entry_date: order.order_date,
+      project_id: order.project_id || null,
       description: `قيد طلب بيع ${order.order_number}`,
       source_type: 'sales',
       source_id: orderId,
@@ -465,7 +473,6 @@ const cancel = async (companyId, userId, orderId) => {
     }
 
     if (order.status === 'confirmed') {
-      // التحقق من عدم تحول الصندوق أو البنك إلى سالب عند عكس التحصيل
       const linkedPayments = await client.query(
         `SELECT * FROM payments
          WHERE company_id = $1 AND reference = $2 AND status = 'confirmed'
@@ -530,6 +537,7 @@ const cancel = async (companyId, userId, orderId) => {
           }));
           const reverse = await JournalEntry.create(client, companyId, {
             entry_date: new Date().toISOString().slice(0, 10),
+            project_id: order.project_id || null,
             description: `إلغاء أمر بيع ${order.order_number}`,
             source_type: 'adjustment',
             source_id: orderId,
@@ -540,7 +548,6 @@ const cancel = async (companyId, userId, orderId) => {
         }
       }
 
-      // إلغاء السندات وعكس الحركات البنكية المرتبطة
       for (const p of linkedPayments.rows) {
         if (p.bank_transaction_id) {
           const btxRes = await client.query(
@@ -837,7 +844,6 @@ async function _submitSalesOrderToEngine(client, companyId, userId, order, userB
   const rate = Number(order.exchange_rate) > 0 ? Number(order.exchange_rate) : 1;
   const amountBase = round2(Number(order.total || 0) * rate);
 
-  // 1) فحص مسار موافقات أوامر البيع
   let outcome = await approvalEngine.submitDocument(
     companyId,
     userId,
@@ -854,13 +860,13 @@ async function _submitSalesOrderToEngine(client, companyId, userId, order, userB
       discount_rate: Number(order.discount_rate || 0),
       metadata: {
         customer_id: order.customer_id,
+        project_id: order.project_id || null,
         discount_rate: Number(order.discount_rate || 0),
       },
     },
     client
   );
 
-  // 2) إذا لم يوجد مسار لـ sales_order وهناك خصم، نفحص مسار الخصم الاستثنائي sales_discount
   if (outcome.auto_approved && Number(order.discount_rate || 0) > 0) {
     outcome = await approvalEngine.submitDocument(
       companyId,
@@ -876,7 +882,11 @@ async function _submitSalesOrderToEngine(client, companyId, userId, order, userB
         branch_id: userBranchId,
         payment_type: order.payment_type,
         discount_rate: Number(order.discount_rate || 0),
-        metadata: { customer_id: order.customer_id, discount_rate: Number(order.discount_rate) },
+        metadata: {
+          customer_id: order.customer_id,
+          project_id: order.project_id || null,
+          discount_rate: Number(order.discount_rate),
+        },
       },
       client
     );

@@ -5,17 +5,32 @@ const ApiError = require('../errors/ApiError');
  * ═══════════════════════════════════════════════════════════════
  * JOURNAL HELPER — أدوات مساعدة لضمان سلامة القيود المحاسبية
  * ═══════════════════════════════════════════════════════════════
- * 
+ *
  * المبدأ: "لا قيد بدون توازن مضمون"
- * 
+ *
  * الدوال:
  *   - round2(n): تقريب لخانتين عشريتين
- *   - assertBalanced(lines, context): يتحقق من توازن السطور
+ *   - assertBalanced(lines, context): يتحقق من توازن السطور وصحة cost_center_id إن وُجد
+ *   - validateCostCenters(client, companyId, lines, context): يتحقق من وجود ونشاط مراكز التكلفة للشركة
+ *   - assertOpenAccountingPeriod(client, companyId, entryDate, context): يتحقق من عدم إغلاق/قفل الفترة المحاسبية
  *   - requireActiveAccounts(client, companyId, codes, context): يجلب ويتحقق من الحسابات
  *   - verifyJournalEntry(client, journalEntryId, context): يتحقق من قيد موجود
- *   - buildJournalLines(...): يبني السطور (اختياري)
+ *   - calculateTotals(items): يحسب الإجماليات
+ *   - buildGoodsReceiptLines(...)
+ *   - buildNoteLines(...)
+ *   - buildPaymentLines(...)
+ *   - buildRefundLines(...)
+ *   - buildCreditApplyLines(...)
+ *   - buildExpenseLines(...)
+ *   - buildExpensePayLines(...)
+ *   - buildPayrollLines(...)
+ *   - buildProductionConsumptionLines(...)
+ *   - buildProductionLaborOverheadLines(...)
+ *   - buildProductionOutputLines(...)
  * ═══════════════════════════════════════════════════════════════
  */
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 // ═══════════════════════════════════════════════════════════════
 // Helpers
@@ -25,9 +40,9 @@ const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 /**
  * يتحقق من توازن السطور قبل الإنشاء
- * @param {Array} lines - [{account_id, debit, credit, description}, ...]
+ * @param {Array} lines - [{account_id, cost_center_id, debit, credit, description}, ...]
  * @param {string} context - للرسالة (مثل "في إذن الاستلام")
- * @throws {ApiError} إذا غير متوازن أو أقل من سطرين
+ * @throws {ApiError} إذا غير متوازن أو أقل من سطرين أو بيانات السطر غير صالحة
  */
 function assertBalanced(lines, context = '') {
   if (!Array.isArray(lines) || lines.length < 2) {
@@ -47,7 +62,6 @@ function assertBalanced(lines, context = '') {
     );
   }
 
-  // تحقق إضافي: كل سطر يجب أن يحتوي debit أو credit (وليس الاثنين، وليس صفر)
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     const d = Number(l.debit || 0);
@@ -55,6 +69,16 @@ function assertBalanced(lines, context = '') {
 
     if (!l.account_id) {
       throw new ApiError(400, `قيد ${context}: السطر ${i + 1} بدون account_id`);
+    }
+
+    if (l.cost_center_id !== undefined && l.cost_center_id !== null && l.cost_center_id !== '') {
+      if (typeof l.cost_center_id !== 'string' || !UUID_REGEX.test(l.cost_center_id)) {
+        throw new ApiError(400, `قيد ${context}: السطر ${i + 1} يحتوي cost_center_id غير صالح`);
+      }
+    }
+
+    if (!Number.isFinite(d) || !Number.isFinite(c)) {
+      throw new ApiError(400, `قيد ${context}: السطر ${i + 1} يحتوي قيمة غير رقمية`);
     }
 
     if (d < 0 || c < 0) {
@@ -81,20 +105,80 @@ function assertBalanced(lines, context = '') {
 }
 
 /**
+ * يتحقق من أن جميع مراكز التكلفة المذكورة في السطور موجودة ونشطة ضمن الشركة
+ */
+async function validateCostCenters(client, companyId, lines, context = '') {
+  if (!Array.isArray(lines) || lines.length === 0) return;
+
+  const ccIds = [
+    ...new Set(
+      lines
+        .map((l) => l.cost_center_id)
+        .filter((id) => typeof id === 'string' && id.trim() !== '')
+    ),
+  ];
+
+  if (ccIds.length === 0) return;
+
+  for (const id of ccIds) {
+    if (!UUID_REGEX.test(id)) {
+      throw new ApiError(400, `قيد ${context}: cost_center_id غير صالح (${id})`);
+    }
+  }
+
+  const r = await client.query(
+    `SELECT id, is_active
+     FROM cost_centers
+     WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+    [companyId, ccIds]
+  );
+
+  const foundMap = new Map(r.rows.map((row) => [row.id, row]));
+  for (const id of ccIds) {
+    const cc = foundMap.get(id);
+    if (!cc) {
+      throw new ApiError(400, `قيد ${context}: مركز التكلفة (${id}) غير موجود في هذه الشركة`);
+    }
+    if (cc.is_active === false) {
+      throw new ApiError(400, `قيد ${context}: مركز التكلفة (${id}) غير نشط`);
+    }
+  }
+}
+
+/**
+ * يتحقق من حالة الفترة المحاسبية لتاريخ القيد قبل الترحيل
+ */
+async function assertOpenAccountingPeriod(client, companyId, entryDate, context = '') {
+  if (!entryDate) return;
+
+  const r = await client.query(
+    `SELECT id, name, status
+     FROM accounting_periods
+     WHERE company_id = $1
+       AND $2::date BETWEEN start_date AND end_date
+     ORDER BY start_date DESC
+     LIMIT 1`,
+    [companyId, entryDate]
+  );
+
+  if (!r.rowCount) return;
+  const period = r.rows[0];
+  if (period.status && period.status !== 'open') {
+    throw new ApiError(
+      400,
+      `لا يمكن ترحيل القيد ${context}: الفترة المحاسبية (${period.name || period.id}) في حالة "${period.status}"`
+    );
+  }
+}
+
+/**
  * يجلب الحسابات المطلوبة ويتحقق من وجودها ونشاطها
- * @param {object} client - pg client
- * @param {string} companyId
- * @param {string[]} codes - أكواد الحسابات (مثل ['113', '114', '211'])
- * @param {string} context - للرسالة
- * @returns {object} map { code: id }
- * @throws {ApiError} إذا كان أي حساب مفقوداً أو غير نشط
  */
 async function requireActiveAccounts(client, companyId, codes, context = '') {
   if (!Array.isArray(codes) || codes.length === 0) {
     throw new ApiError(400, `لا توجد حسابات مطلوبة ${context}`);
   }
 
-  // إزالة التكرار
   const uniqueCodes = [...new Set(codes)];
 
   const r = await client.query(
@@ -143,10 +227,6 @@ async function requireActiveAccounts(client, companyId, codes, context = '') {
 
 /**
  * يتحقق من قيد موجود (بعد الإنشاء) — defensive
- * @param {object} client
- * @param {string} journalEntryId
- * @param {string} context
- * @throws {ApiError} إذا كان القيد غير متوازن أو مفقود
  */
 async function verifyJournalEntry(client, journalEntryId, context = '') {
   if (!journalEntryId) {
@@ -187,8 +267,6 @@ async function verifyJournalEntry(client, journalEntryId, context = '') {
 
 /**
  * يحسب الإجماليات من البنود
- * @param {Array} items - [{quantity, unit_price, discount_rate, tax_rate}, ...]
- * @returns {{subtotal, discount_total, tax_total, total}}
  */
 function calculateTotals(items) {
   let subtotal = 0;
@@ -221,12 +299,6 @@ function calculateTotals(items) {
 
 /**
  * يبني سطور القيد لاستلام بضاعة
- * @param {object} params
- *   - accounts: { '113': id, '114': id, '211': id, '1111': id }
- *   - subtotal, taxTotal, total
- *   - paymentType: 'cash' | 'credit'
- *   - reference: string (رقم الإذن)
- * @returns {Array} lines
  */
 function buildGoodsReceiptLines({
   accounts,
@@ -235,32 +307,34 @@ function buildGoodsReceiptLines({
   total,
   paymentType,
   reference,
+  costCenterId = null,
 }) {
   const lines = [];
+  const ccId = costCenterId || null;
 
-  // Dr 113 (مخزون)
   lines.push({
     account_id: accounts['113'],
+    cost_center_id: ccId,
     debit: subtotal,
     credit: 0,
     description: `استلام بضاعة ${reference}`,
   });
 
-  // Dr 114 (ضريبة مدخلات) إن وُجدت
   if (taxTotal > 0.01) {
     lines.push({
       account_id: accounts['114'],
+      cost_center_id: ccId,
       debit: taxTotal,
       credit: 0,
       description: `ضريبة استلام ${reference}`,
     });
   }
 
-  // Cr (ذمم موردين أو صندوق)
   const creditAccountId =
     paymentType === 'cash' ? accounts['1111'] : accounts['211'];
   lines.push({
     account_id: creditAccountId,
+    cost_center_id: ccId,
     debit: 0,
     credit: total,
     description:
@@ -274,13 +348,6 @@ function buildGoodsReceiptLines({
 
 /**
  * يبني سطور قيد إشعار مدين/دائن
- * @param {object} params
- *   - accounts: { '112': id, '211': id, '411': id, '511': id, '518': id }
- *   - noteType: 'credit' | 'debit'
- *   - partyType: 'customer' | 'supplier'
- *   - total
- *   - reference
- * @returns {Array} lines
  */
 function buildNoteLines({
   accounts,
@@ -288,21 +355,24 @@ function buildNoteLines({
   partyType,
   total,
   reference,
+  costCenterId = null,
 }) {
   const isCustomer = partyType === 'customer';
   const isCredit = noteType === 'credit';
+  const ccId = costCenterId || null;
 
   if (isCredit && isCustomer) {
-    // Dr مرتجع مبيعات / Cr ذمم عملاء
     return [
       {
         account_id: accounts['411'],
+        cost_center_id: ccId,
         debit: total,
         credit: 0,
         description: `إشعار دائن ${reference}`,
       },
       {
         account_id: accounts['112'],
+        cost_center_id: null,
         debit: 0,
         credit: total,
         description: `إشعار دائن ${reference}`,
@@ -311,16 +381,17 @@ function buildNoteLines({
   }
 
   if (isCredit && !isCustomer) {
-    // Dr ذمم موردين / Cr مرتجع مشتريات
     return [
       {
         account_id: accounts['211'],
+        cost_center_id: null,
         debit: total,
         credit: 0,
         description: `إشعار دائن ${reference}`,
       },
       {
         account_id: accounts['511'],
+        cost_center_id: ccId,
         debit: 0,
         credit: total,
         description: `إشعار دائن ${reference}`,
@@ -329,16 +400,17 @@ function buildNoteLines({
   }
 
   if (!isCredit && isCustomer) {
-    // Dr ذمم عملاء / Cr إيرادات أخرى
     return [
       {
         account_id: accounts['112'],
+        cost_center_id: null,
         debit: total,
         credit: 0,
         description: `إشعار مدين ${reference}`,
       },
       {
         account_id: accounts['411'],
+        cost_center_id: ccId,
         debit: 0,
         credit: total,
         description: `إشعار مدين ${reference}`,
@@ -346,17 +418,17 @@ function buildNoteLines({
     ];
   }
 
-  // !isCredit && !isCustomer
-  // Dr مصاريف أخرى / Cr ذمم موردين
   return [
     {
       account_id: accounts['518'],
+      cost_center_id: ccId,
       debit: total,
       credit: 0,
       description: `إشعار مدين ${reference}`,
     },
     {
       account_id: accounts['211'],
+      cost_center_id: null,
       debit: 0,
       credit: total,
       description: `إشعار مدين ${reference}`,
@@ -366,28 +438,30 @@ function buildNoteLines({
 
 /**
  * يبني سطور قيد دفع/قبض
- * @param {object} params
- *   - accounts: { cashAccountId, partyAccountId }
- *   - amount
- *   - direction: 'receive' | 'pay'
- *     • receive: Dr cash / Cr party (استلام نقد)
- *     • pay:     Dr party / Cr cash (دفع نقد)
- *   - reference
- * @returns {Array} lines
  */
-function buildPaymentLines({ accounts, amount, direction, reference, description }) {
+function buildPaymentLines({
+  accounts,
+  amount,
+  direction,
+  reference,
+  description,
+  costCenterId = null,
+}) {
   const desc = description || reference || '';
+  const ccId = costCenterId || null;
 
   if (direction === 'receive') {
     return [
       {
         account_id: accounts.cashAccountId,
+        cost_center_id: null,
         debit: amount,
         credit: 0,
         description: `قبض — ${desc}`,
       },
       {
         account_id: accounts.partyAccountId,
+        cost_center_id: ccId,
         debit: 0,
         credit: amount,
         description: `قبض — ${desc}`,
@@ -395,16 +469,17 @@ function buildPaymentLines({ accounts, amount, direction, reference, description
     ];
   }
 
-  // pay
   return [
     {
       account_id: accounts.partyAccountId,
+      cost_center_id: ccId,
       debit: amount,
       credit: 0,
       description: `دفع — ${desc}`,
     },
     {
       account_id: accounts.cashAccountId,
+      cost_center_id: null,
       debit: 0,
       credit: amount,
       description: `دفع — ${desc}`,
@@ -414,18 +489,19 @@ function buildPaymentLines({ accounts, amount, direction, reference, description
 
 /**
  * يبني سطور قيد استرداد لعميل
- * Dr ذمم عملاء / Cr صندوق
  */
-function buildRefundLines({ accounts, amount, reference }) {
+function buildRefundLines({ accounts, amount, reference, costCenterId = null }) {
   return [
     {
-      account_id: accounts.partyAccountId,  // ذمم عملاء
+      account_id: accounts.partyAccountId,
+      cost_center_id: costCenterId || null,
       debit: amount,
       credit: 0,
       description: `استرداد — ${reference || ''}`,
     },
     {
-      account_id: accounts.cashAccountId,   // صندوق
+      account_id: accounts.cashAccountId,
+      cost_center_id: null,
       debit: 0,
       credit: amount,
       description: `استرداد — ${reference || ''}`,
@@ -434,18 +510,21 @@ function buildRefundLines({ accounts, amount, reference }) {
 }
 
 /**
- * يبني سطور قيد تخصيص رصيد (Dr party / Cr party — صافي صفر للتتبع)
+ * يبني سطور قيد تخصيص رصيد
  */
-function buildCreditApplyLines({ accounts, amount, reference }) {
+function buildCreditApplyLines({ accounts, amount, reference, costCenterId = null }) {
+  const ccId = costCenterId || null;
   return [
     {
       account_id: accounts.partyAccountId,
+      cost_center_id: ccId,
       debit: amount,
       credit: 0,
       description: `تخصيص رصيد — ${reference || ''}`,
     },
     {
       account_id: accounts.partyAccountId,
+      cost_center_id: ccId,
       debit: 0,
       credit: amount,
       description: `تخصيص رصيد — ${reference || ''}`,
@@ -455,9 +534,6 @@ function buildCreditApplyLines({ accounts, amount, reference }) {
 
 /**
  * يبني سطور قيد إنشاء مصروف
- * - نقد: Dr expense / Cr cash
- * - آجل: Dr expense / Cr payable
- * - جزئي: Dr expense / Cr cash + Cr payable
  */
 function buildExpenseLines({
   accounts,
@@ -465,10 +541,12 @@ function buildExpenseLines({
   paidBase,
   creditBase,
   description,
+  costCenterId = null,
 }) {
   const lines = [
     {
       account_id: accounts.expenseAccountId,
+      cost_center_id: costCenterId || null,
       debit: amountBase,
       credit: 0,
       description: description || 'مصروف',
@@ -478,6 +556,7 @@ function buildExpenseLines({
   if (paidBase > 0) {
     lines.push({
       account_id: accounts.cashAccountId,
+      cost_center_id: null,
       debit: 0,
       credit: paidBase,
       description: 'دفع نقدي',
@@ -487,6 +566,7 @@ function buildExpenseLines({
   if (creditBase > 0) {
     lines.push({
       account_id: accounts.payableAccountId,
+      cost_center_id: null,
       debit: 0,
       credit: creditBase,
       description: `ذمة مورد — ${description || ''}`,
@@ -503,16 +583,19 @@ function buildExpensePayLines({
   accounts,
   amountBase,
   reference,
+  costCenterId = null,
 }) {
   return [
     {
       account_id: accounts.payableAccountId,
+      cost_center_id: costCenterId || null,
       debit: amountBase,
       credit: 0,
       description: `دفع ذمة مورد — ${reference || ''}`,
     },
     {
       account_id: accounts.cashAccountId,
+      cost_center_id: null,
       debit: 0,
       credit: amountBase,
       description: `صرف نقدي — ${reference || ''}`,
@@ -522,18 +605,6 @@ function buildExpensePayLines({
 
 /**
  * يبني سطور قيد مسير رواتب
- *
- * Dr 512   رواتب وأجور              (gross)
- * Dr 5240  تأمينات اجتماعية (حصة الشركة)  (employerSocial)
- * Cr 2130  رواتب مستحقة              (net)
- * Cr 2131  تأمينات اجتماعية مستحقة   (employeeSocial + employerSocial)
- * Cr 2132  ضريبة دخل مستحقة          (tax)
- *
- * @param {object} params
- *   - accounts: { '512': id, '5240': id, '2130': id, '2131': id, '2132': id }
- *   - gross, net, employeeSocial, employerSocial, tax
- *   - reference
- * @returns {Array} lines
  */
 function buildPayrollLines({
   accounts,
@@ -543,50 +614,52 @@ function buildPayrollLines({
   employerSocial,
   tax,
   reference,
+  costCenterId = null,
 }) {
   const lines = [];
+  const ccId = costCenterId || null;
 
-  // Dr 512 — إجمالي الرواتب
   lines.push({
     account_id: accounts['512'],
+    cost_center_id: ccId,
     debit: round2(gross),
     credit: 0,
     description: `رواتب — مسير ${reference}`,
   });
 
-  // Dr 5240 — حصة الشركة في التأمينات
   if (employerSocial > 0.01) {
     lines.push({
       account_id: accounts['5240'],
+      cost_center_id: ccId,
       debit: round2(employerSocial),
       credit: 0,
       description: `تأمينات — حصة الشركة — ${reference}`,
     });
   }
 
-  // Cr 2130 — صافي الرواتب المستحقة
   lines.push({
     account_id: accounts['2130'],
+    cost_center_id: null,
     debit: 0,
     credit: round2(net),
     description: `صافي رواتب مستحقة — ${reference}`,
   });
 
-  // Cr 2131 — التأمينات المستحقة (حصة الموظف + حصة الشركة)
   const socialTotal = round2(employeeSocial + employerSocial);
   if (socialTotal > 0.01) {
     lines.push({
       account_id: accounts['2131'],
+      cost_center_id: null,
       debit: 0,
       credit: socialTotal,
       description: `تأمينات مستحقة — ${reference}`,
     });
   }
 
-  // Cr 2132 — ضريبة الدخل المستحقة
   if (tax > 0.01) {
     lines.push({
       account_id: accounts['2132'],
+      cost_center_id: null,
       debit: 0,
       credit: round2(tax),
       description: `ضريبة دخل مستحقة — ${reference}`,
@@ -595,18 +668,146 @@ function buildPayrollLines({
 
   return lines;
 }
+
+/**
+ * يبني سطور قيد صرف أو إرجاع مواد خام على أمر إنتاج (WIP)
+ */
+function buildProductionConsumptionLines({
+  wipAccountId,
+  inventoryAccountId,
+  amount,
+  consumptionType = 'issue',
+  productName = '',
+  reference = '',
+  costCenterId = null,
+}) {
+  const amt = round2(amount);
+  const ccId = costCenterId || null;
+  if (amt <= 0) return [];
+
+  if (consumptionType === 'return') {
+    return [
+      {
+        account_id: inventoryAccountId,
+        cost_center_id: ccId,
+        debit: amt,
+        credit: 0,
+        description: `إرجاع خامات ${reference}: ${productName}`.trim(),
+      },
+      {
+        account_id: wipAccountId,
+        cost_center_id: ccId,
+        debit: 0,
+        credit: amt,
+        description: `تخفيض WIP ${reference}: ${productName}`.trim(),
+      },
+    ];
+  }
+
+  return [
+    {
+      account_id: wipAccountId,
+      cost_center_id: ccId,
+      debit: amt,
+      credit: 0,
+      description: `صرف خامات ${reference}: ${productName}`.trim(),
+    },
+    {
+      account_id: inventoryAccountId,
+      cost_center_id: ccId,
+      debit: 0,
+      credit: amt,
+      description: `تخفيض مخزون ${reference}: ${productName}`.trim(),
+    },
+  ];
+}
+
+/**
+ * يبني سطور قيد تحميل العمالة أو المصاريف الصناعية على أمر إنتاج (WIP)
+ */
+function buildProductionLaborOverheadLines({
+  wipAccountId,
+  offsetAccountId,
+  amount,
+  costCategory = 'direct_labor',
+  reference = '',
+  costCenterId = null,
+}) {
+  const amt = round2(amount);
+  const ccId = costCenterId || null;
+
+  return [
+    {
+      account_id: wipAccountId,
+      cost_center_id: ccId,
+      debit: amt,
+      credit: 0,
+      description: `تحميل WIP (${costCategory}) ${reference}`.trim(),
+    },
+    {
+      account_id: offsetAccountId,
+      cost_center_id: ccId,
+      debit: 0,
+      credit: amt,
+      description: `تكلفة محملة (${costCategory}) ${reference}`.trim(),
+    },
+  ];
+}
+
+/**
+ * يبني سطور قيد توريد منتج تام أو هالك وتقفيل WIP
+ */
+function buildProductionOutputLines({
+  targetAccountId,
+  wipAccountId,
+  amount,
+  outputType = 'finished_good',
+  productName = '',
+  reference = '',
+  costCenterId = null,
+}) {
+  const amt = round2(amount);
+  const ccId = costCenterId || null;
+  if (amt <= 0) return [];
+
+  return [
+    {
+      account_id: targetAccountId,
+      cost_center_id: ccId,
+      debit: amt,
+      credit: 0,
+      description:
+        outputType === 'scrap'
+          ? `هالك إنتاج ${reference}: ${productName}`.trim()
+          : `استلام إنتاج ${reference}: ${productName}`.trim(),
+    },
+    {
+      account_id: wipAccountId,
+      cost_center_id: ccId,
+      debit: 0,
+      credit: amt,
+      description: `تقفيل WIP ${reference}`.trim(),
+    },
+  ];
+}
+
 module.exports = {
   round2,
   assertBalanced,
+  validateCostCenters,
+  assertOpenAccountingPeriod,
   requireActiveAccounts,
   verifyJournalEntry,
   calculateTotals,
   buildGoodsReceiptLines,
   buildNoteLines,
-   buildPaymentLines,
+  buildPaymentLines,
   buildRefundLines,
   buildCreditApplyLines,
- buildExpenseLines,
+  buildExpenseLines,
   buildExpensePayLines,
-  buildPayrollLines
+  buildPayrollLines,
+  buildProductionConsumptionLines,
+  buildProductionLaborOverheadLines,
+  buildProductionOutputLines,
 };

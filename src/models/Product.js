@@ -2,6 +2,15 @@
 const { pool } = require('../config/pool');
 const ApiError = require('../errors/ApiError');
 
+const VALID_ITEM_TYPES = [
+  'stockable',
+  'service',
+  'raw_material',
+  'semi_finished',
+  'finished_good',
+  'consumable',
+];
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Helpers
 // ═══════════════════════════════════════════════════════════════════════════
@@ -14,6 +23,51 @@ function paginate(page, limit, def = 100, max = 100) {
 
 function round2(n) {
   return Math.round((Number(n) || 0) * 100) / 100;
+}
+
+function parseBooleanFlag(val, fallback) {
+  if (val === undefined || val === null) return fallback;
+  if (typeof val === 'boolean') return val;
+  if (val === 'true' || val === '1' || val === 1) return true;
+  if (val === 'false' || val === '0' || val === 0) return false;
+  return fallback;
+}
+
+function resolveTrackingFlags(data, existing = null) {
+  const itemType = data.item_type ?? existing?.item_type ?? 'stockable';
+  if (!VALID_ITEM_TYPES.includes(itemType)) {
+    throw new ApiError(
+      400,
+      `Invalid item_type: '${itemType}'. Allowed: ${VALID_ITEM_TYPES.join(', ')}`
+    );
+  }
+
+  let trackInventory = parseBooleanFlag(
+    data.track_inventory,
+    existing?.track_inventory ?? true
+  );
+  let trackBatches = parseBooleanFlag(
+    data.track_batches,
+    existing?.track_batches ?? true
+  );
+  let trackExpiry = parseBooleanFlag(
+    data.track_expiry,
+    existing?.track_expiry ?? true
+  );
+
+  // يتطابق مع trigger قاعدة البيانات fn_sync_product_tracking_flags()
+  if (itemType === 'service') {
+    trackInventory = false;
+    trackBatches = false;
+    trackExpiry = false;
+  }
+
+  return {
+    item_type: itemType,
+    track_inventory: trackInventory,
+    track_batches: trackBatches,
+    track_expiry: trackExpiry,
+  };
 }
 
 // هل يستوفي المنتج شروط الإضافة التلقائية للكتالوج؟
@@ -116,6 +170,8 @@ class Product {
   static async list(companyId, {
     search,
     is_active,
+    item_type,
+    track_inventory,
     product_type,
     has_global_link,
     page = 1,
@@ -143,6 +199,14 @@ class Product {
       params.push(is_active);
       conds.push(`p.is_active = $${params.length}`);
     }
+    if (item_type) {
+      params.push(item_type);
+      conds.push(`p.item_type = $${params.length}`);
+    }
+    if (track_inventory !== undefined) {
+      params.push(parseBooleanFlag(track_inventory, true));
+      conds.push(`p.track_inventory = $${params.length}`);
+    }
     if (product_type) {
       params.push(product_type);
       conds.push(`gp.product_type = $${params.length}`);
@@ -158,7 +222,8 @@ class Product {
     const rows = await pool.query(
       `SELECT
          p.id, p.sku, p.barcode, p.name, p.unit,
-         p.category, p.cost_price, p.selling_price, p.profit_margin,
+         p.category, p.item_type, p.track_inventory, p.track_batches, p.track_expiry,
+         p.standard_cost, p.cost_price, p.selling_price, p.profit_margin,
          p.markup_percentage, p.pricing_policy,
          p.tax_rate_id, p.min_stock_level, p.is_active, p.created_at,
          p.base_unit_id,
@@ -234,7 +299,8 @@ class Product {
   static async findById(companyId, id) {
     const r = await pool.query(
       `SELECT p.id, p.sku, p.barcode, p.name, p.unit,
-              p.category, p.cost_price, p.selling_price, p.profit_margin,
+              p.category, p.item_type, p.track_inventory, p.track_batches, p.track_expiry,
+              p.standard_cost, p.cost_price, p.selling_price, p.profit_margin,
               p.markup_percentage, p.pricing_policy,
               p.tax_rate_id, p.revenue_account_id, p.inventory_account_id, p.cogs_account_id,
               p.min_stock_level, p.is_active, p.created_at,
@@ -312,7 +378,8 @@ class Product {
     const r = await pool.query(
       `SELECT pb.id, pb.batch_number, pb.expiry_date, pb.quantity,
               pb.cost_price, pb.cost_price_base,
-              w.name AS warehouse_name
+              w.name AS warehouse_name,
+              w.warehouse_type AS warehouse_type
        FROM product_batches pb
        JOIN warehouses w ON w.id = pb.warehouse_id
        WHERE pb.company_id = $1 AND pb.product_id = $2 AND pb.quantity > 0
@@ -331,7 +398,7 @@ class Product {
   }
 
   // ═══════════════════════════════════════════════════════════════════════
-  // إنشاء منتج (مع دعم الوحدات الفرعية)
+  // إنشاء منتج (مع دعم الوحدات الفرعية وأعلام التتبع والتكلفة المعيارية)
   // ═══════════════════════════════════════════════════════════════════════
   static async create(client, companyId, data) {
     // 1) تحقق base_unit_id
@@ -394,6 +461,17 @@ class Product {
       throw new ApiError(400, 'pricing_policy must be "fixed" or "auto_markup"');
     }
 
+    // 4b) تحقق item_type وأعلام التتبع و standard_cost
+    const tracking = resolveTrackingFlags(data);
+    let standardCost = 0;
+    if (data.standard_cost !== undefined && data.standard_cost !== null && data.standard_cost !== '') {
+      const sc = Number(data.standard_cost);
+      if (!Number.isFinite(sc) || sc < 0) {
+        throw new ApiError(400, 'standard_cost must be >= 0');
+      }
+      standardCost = round2(sc);
+    }
+
     // 5) ربط الكتالوج العالمي
     let gp = null;
     let finalData = { ...data };
@@ -430,15 +508,19 @@ class Product {
     const r = await client.query(
       `INSERT INTO products
          (company_id, sku, barcode, name, unit, category,
-          cost_price, selling_price, profit_margin,
+          item_type, track_inventory, track_batches, track_expiry,
+          standard_cost, cost_price, selling_price, profit_margin,
           markup_percentage, pricing_policy,
           tax_rate_id, revenue_account_id, inventory_account_id, cogs_account_id,
           min_stock_level, base_unit_id,
           global_product_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-               $12, $13, $14, $15, $16, $17, $18)
+       VALUES ($1, $2, $3, $4, $5, $6,
+               $7, $8, $9, $10,
+               $11, $12, $13, $14, $15, $16,
+               $17, $18, $19, $20, $21, $22, $23)
        RETURNING id, sku, barcode, name, unit, category,
-                 cost_price, selling_price, profit_margin,
+                 item_type, track_inventory, track_batches, track_expiry,
+                 standard_cost, cost_price, selling_price, profit_margin,
                  markup_percentage, pricing_policy,
                  is_active, created_at, base_unit_id,
                  global_product_id`,
@@ -449,6 +531,11 @@ class Product {
         finalData.name,
         finalData.unit,
         finalData.category || null,
+        tracking.item_type,
+        tracking.track_inventory,
+        tracking.track_batches,
+        tracking.track_expiry,
+        standardCost,
         cost, selling, round2(profitMargin),
         markup,
         policy,
@@ -512,9 +599,17 @@ class Product {
   // تعديل منتج
   // ═══════════════════════════════════════════════════════════════════════
   static async update(companyId, id, payload) {
+    const existingRes = await pool.query(
+      `SELECT id, item_type, track_inventory, track_batches, track_expiry
+       FROM products WHERE id = $1 AND company_id = $2`,
+      [id, companyId]
+    );
+    if (!existingRes.rowCount) return null;
+    const existing = existingRes.rows[0];
+
     const allowed = [
       'sku', 'barcode', 'name', 'unit', 'category',
-      'cost_price', 'selling_price', 'profit_margin',
+      'standard_cost', 'cost_price', 'selling_price', 'profit_margin',
       'markup_percentage', 'pricing_policy',
       'tax_rate_id', 'revenue_account_id', 'inventory_account_id', 'cogs_account_id',
       'min_stock_level', 'is_active',
@@ -530,6 +625,12 @@ class Product {
             throw new ApiError(400, 'markup_percentage must be between 0 and 1000');
           }
           params.push(m);
+        } else if (k === 'standard_cost' && payload[k] !== null) {
+          const sc = Number(payload[k]);
+          if (!Number.isFinite(sc) || sc < 0) {
+            throw new ApiError(400, 'standard_cost must be >= 0');
+          }
+          params.push(round2(sc));
         } else if (k === 'pricing_policy') {
           if (!['fixed', 'auto_markup'].includes(payload[k])) {
             throw new ApiError(400, 'pricing_policy must be "fixed" or "auto_markup"');
@@ -540,6 +641,25 @@ class Product {
         }
         fields.push(`${k} = $${params.length}`);
       }
+    }
+
+    const hasTrackingChange = (
+      payload.item_type !== undefined ||
+      payload.track_inventory !== undefined ||
+      payload.track_batches !== undefined ||
+      payload.track_expiry !== undefined
+    );
+
+    if (hasTrackingChange) {
+      const tracking = resolveTrackingFlags(payload, existing);
+      params.push(tracking.item_type);
+      fields.push(`item_type = $${params.length}`);
+      params.push(tracking.track_inventory);
+      fields.push(`track_inventory = $${params.length}`);
+      params.push(tracking.track_batches);
+      fields.push(`track_batches = $${params.length}`);
+      params.push(tracking.track_expiry);
+      fields.push(`track_expiry = $${params.length}`);
     }
 
     // global_product_id
@@ -587,7 +707,9 @@ class Product {
     const r = await pool.query(
       `UPDATE products SET ${fields.join(', ')}
        WHERE id = $${params.length - 1} AND company_id = $${params.length}
-       RETURNING id, sku, name, unit, category, cost_price, selling_price,
+       RETURNING id, sku, name, unit, category,
+                 item_type, track_inventory, track_batches, track_expiry,
+                 standard_cost, cost_price, selling_price,
                  profit_margin, markup_percentage, pricing_policy,
                  is_active, base_unit_id, global_product_id`,
       params
@@ -675,6 +797,7 @@ class Product {
             json_build_object(
               'warehouse_id', b.warehouse_id,
               'warehouse_name', w.name,
+              'warehouse_type', w.warehouse_type,
               'batch_id', b.id,
               'batch_number', b.batch_number,
               'expiry_date', b.expiry_date,
@@ -682,7 +805,7 @@ class Product {
               'cost_price', b.cost_price,
               'cost_price_base', b.cost_price_base
             )
-            ORDER BY b.expiry_date ASC
+            ORDER BY b.expiry_date ASC NULLS LAST
           ) FILTER (WHERE b.quantity > 0),
           '[]'::json
         ) AS batches
@@ -712,6 +835,11 @@ class Product {
         p.name AS product_name,
         p.name AS name,
         p.sku,
+        p.item_type,
+        p.track_inventory,
+        p.track_batches,
+        p.track_expiry,
+        p.standard_cost,
         p.base_unit_id,
         p.global_product_id,
         gp.name AS global_name,
@@ -740,6 +868,7 @@ class Product {
             json_build_object(
               'warehouse_id', b.warehouse_id,
               'warehouse_name', w.name,
+              'warehouse_type', w.warehouse_type,
               'batch_id', b.id,
               'batch_number', b.batch_number,
               'expiry_date', b.expiry_date,
@@ -747,7 +876,7 @@ class Product {
               'cost_price', b.cost_price,
               'cost_price_base', b.cost_price_base
             )
-            ORDER BY b.expiry_date ASC
+            ORDER BY b.expiry_date ASC NULLS LAST
           ) FILTER (WHERE b.id IS NOT NULL AND b.quantity > 0),
           '[]'::json
         ) AS batches,
@@ -780,7 +909,8 @@ class Product {
         ON b.product_id = p.id AND b.company_id = p.company_id
       LEFT JOIN warehouses w ON w.id = b.warehouse_id
       WHERE p.company_id = $1 AND p.is_active = TRUE
-      GROUP BY p.id, p.name, p.sku, p.cost_price, p.selling_price,
+      GROUP BY p.id, p.name, p.sku, p.item_type, p.track_inventory, p.track_batches,
+               p.track_expiry, p.standard_cost, p.cost_price, p.selling_price,
                p.markup_percentage, p.pricing_policy,
                p.base_unit_id, p.global_product_id,
                gp.name, gp.product_type,
@@ -906,3 +1036,4 @@ class Product {
 }
 
 module.exports = Product;
+module.exports.VALID_ITEM_TYPES = VALID_ITEM_TYPES;

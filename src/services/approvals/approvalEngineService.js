@@ -26,10 +26,21 @@ const ENTITY_SYNC_TABLES = new Set([
   'leave_requests',
   'employee_advances',
   'custom_approval_requests',
+  'boms',
+  'production_orders',
+  'service_contracts',
+  'work_orders',
+  'projects',
+  'project_budgets',
+  'project_variation_orders',
+  'progress_claims',
+  'subcontractor_contracts',
+  'subcontractor_bills',
 ]);
 
 const TABLES_WITH_STATUS_SYNC = new Set([
   'purchase_orders',
+  'sales_orders',
   'expenses',
   'payments',
   'cash_transfers',
@@ -40,9 +51,16 @@ const TABLES_WITH_STATUS_SYNC = new Set([
   'leave_requests',
   'employee_advances',
   'custom_approval_requests',
-
-  'sales_orders',
-  
+  'boms',
+  'production_orders',
+  'service_contracts',
+  'work_orders',
+  'projects',
+  'project_budgets',
+  'project_variation_orders',
+  'progress_claims',
+  'subcontractor_contracts',
+  'subcontractor_bills',
 ]);
 
 const TABLES_WITH_APPROVAL_COLUMNS = new Set([
@@ -51,6 +69,11 @@ const TABLES_WITH_APPROVAL_COLUMNS = new Set([
   'payments',
   'payroll_runs',
   'leave_requests',
+  'boms',
+  'production_orders',
+  'service_contracts',
+  'projects',
+  'project_variation_orders',
 ]);
 
 async function syncEntityDocument(client, companyId, entityTable, entityId, {
@@ -69,11 +92,12 @@ async function syncEntityDocument(client, companyId, entityTable, entityId, {
   if (!TABLES_WITH_STATUS_SYNC.has(entityTable)) return;
 
   if (targetStatus === 'approved' && TABLES_WITH_APPROVAL_COLUMNS.has(entityTable)) {
+    const finalStatus = ['boms', 'service_contracts'].includes(entityTable) ? 'active' : 'approved';
     await client.query(
       `UPDATE ${entityTable}
-       SET status = 'approved', approved_by = $1, approved_at = NOW()
-       WHERE id = $2 AND company_id = $3`,
-      [actorUserId, entityId, companyId]
+       SET status = $1, approved_by = $2, approved_at = NOW()
+       WHERE id = $3 AND company_id = $4`,
+      [finalStatus, actorUserId, entityId, companyId]
     );
     return;
   }
@@ -97,9 +121,15 @@ async function syncEntityDocument(client, companyId, entityTable, entityId, {
     return;
   }
 
+  let resolvedStatus = targetStatus;
+  if (targetStatus === 'approved') {
+    if (['projects', 'subcontractor_contracts'].includes(entityTable)) resolvedStatus = 'active';
+    else if (entityTable === 'work_orders') resolvedStatus = 'scheduled';
+  }
+
   await client.query(
     `UPDATE ${entityTable} SET status = $1 WHERE id = $2 AND company_id = $3`,
-    [targetStatus, entityId, companyId]
+    [resolvedStatus, entityId, companyId]
   );
 }
 
@@ -187,9 +217,10 @@ async function notifyRequester(companyId, request, outcome, comment = null) {
 async function activateNextStepGroup(client, companyId, request, revisionNo, startOrder) {
   const stepsRes = await client.query(
     `SELECT * FROM approval_request_steps
-     WHERE request_id = $1 AND revision_no = $2 AND status = 'waiting' AND step_order >= $3
+     WHERE request_id = $1 AND company_id = $2 AND revision_no = $3
+       AND status = 'waiting' AND step_order >= $4
      ORDER BY step_order ASC, created_at ASC`,
-    [request.id, revisionNo, startOrder]
+    [request.id, companyId, revisionNo, startOrder]
   );
 
   if (!stepsRes.rowCount) {
@@ -205,8 +236,10 @@ async function activateNextStepGroup(client, companyId, request, revisionNo, sta
       // تخطي اختياري إذا كان القالب يسمح وكانت الخطوة لمقدم الطلب نفسه
       const wfStepRes = st.workflow_step_id
         ? await client.query(
-            `SELECT can_skip_if_requester_is_approver, sla_hours FROM approval_workflow_steps WHERE id = $1`,
-            [st.workflow_step_id]
+            `SELECT can_skip_if_requester_is_approver, sla_hours
+             FROM approval_workflow_steps
+             WHERE id = $1 AND company_id = $2`,
+            [st.workflow_step_id, companyId]
           )
         : { rows: [] };
       const wfStep = wfStepRes.rows[0];
@@ -215,8 +248,8 @@ async function activateNextStepGroup(client, companyId, request, revisionNo, sta
         await client.query(
           `UPDATE approval_request_steps
            SET status = 'skipped', is_active_step = FALSE, acted_at = NOW(), comment = 'تخطي تلقائي (نفس مقدم الطلب)'
-           WHERE id = $1`,
-          [st.id]
+           WHERE id = $1 AND company_id = $2`,
+          [st.id, companyId]
         );
         await client.query(
           `INSERT INTO approval_decisions (company_id, request_id, request_step_id, revision_no, step_order, action, actor_user_id, comment)
@@ -233,9 +266,9 @@ async function activateNextStepGroup(client, companyId, request, revisionNo, sta
       const upd = await client.query(
         `UPDATE approval_request_steps
          SET status = 'pending', is_active_step = TRUE, due_at = $1
-         WHERE id = $2
+         WHERE id = $2 AND company_id = $3
          RETURNING *`,
-        [dueAt, st.id]
+        [dueAt, st.id, companyId]
       );
       activated.push(upd.rows[0]);
     }
@@ -250,8 +283,8 @@ async function activateNextStepGroup(client, companyId, request, revisionNo, sta
         `UPDATE approval_requests
          SET current_step_order = $1,
              due_at = $2
-         WHERE id = $3`,
-        [order, minDue ? new Date(minDue) : null, request.id]
+         WHERE id = $3 AND company_id = $4`,
+        [order, minDue ? new Date(minDue) : null, request.id, companyId]
       );
       return { completedAll: false, activatedSteps: activated, currentOrder: order };
     }
@@ -358,7 +391,7 @@ const submitDocument = async (companyId, userId, payload, externalClient = null)
              final_decision_by = NULL,
              final_decision_at = NULL,
              final_comment = NULL
-         WHERE id = $10
+         WHERE id = $10 AND company_id = $11
          RETURNING *`,
         [
           workflow.id,
@@ -371,6 +404,7 @@ const submitDocument = async (companyId, userId, payload, externalClient = null)
           JSON.stringify(metadata || {}),
           revisionNo,
           existingReq.id,
+          companyId,
         ]
       );
       request = upd.rows[0];
@@ -466,8 +500,8 @@ const submitDocument = async (companyId, userId, payload, externalClient = null)
       await client.query(
         `UPDATE approval_requests
          SET status = 'approved', final_decision_by = $1, final_decision_at = NOW(), final_comment = 'اعتماد تلقائي'
-         WHERE id = $2`,
-        [userId, request.id]
+         WHERE id = $2 AND company_id = $3`,
+        [userId, request.id, companyId]
       );
       await syncEntityDocument(client, companyId, entity_table, entity_id, {
         approvalRequestId: request.id,
@@ -515,7 +549,7 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
     const reqRes = await client.query(
       `SELECT ar.*, aw.allow_self_approval
        FROM approval_requests ar
-       LEFT JOIN approval_workflows aw ON aw.id = ar.workflow_id
+       LEFT JOIN approval_workflows aw ON aw.id = ar.workflow_id AND aw.company_id = ar.company_id
        WHERE ar.id = $1 AND ar.company_id = $2
        FOR UPDATE OF ar`,
       [requestId, companyId]
@@ -601,8 +635,8 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
     await client.query(
       `UPDATE approval_request_steps
        SET status = $1, is_active_step = FALSE, acted_by = $2, acted_at = NOW(), comment = $3
-       WHERE id = $4`,
-      [stepStatus, userId, comment, step.id]
+       WHERE id = $4 AND company_id = $5`,
+      [stepStatus, userId, comment, step.id, companyId]
     );
 
     await client.query(
@@ -629,8 +663,8 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
       await client.query(
         `UPDATE approval_request_steps
          SET status = 'cancelled', is_active_step = FALSE
-         WHERE request_id = $1 AND revision_no = $2 AND status IN ('pending', 'waiting')`,
-        [request.id, request.revision_count]
+         WHERE request_id = $1 AND company_id = $2 AND revision_no = $3 AND status IN ('pending', 'waiting')`,
+        [request.id, companyId, request.revision_count]
       );
 
       const finalReqStatus = decision === 'reject' ? 'rejected' : 'returned_for_edit';
@@ -642,8 +676,8 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
              final_decision_at = NOW(),
              final_comment = $4,
              due_at = NULL
-         WHERE id = $5`,
-        [finalReqStatus, step.step_order, userId, comment, request.id]
+         WHERE id = $5 AND company_id = $6`,
+        [finalReqStatus, step.step_order, userId, comment, request.id, companyId]
       );
 
       await syncEntityDocument(client, companyId, request.entity_table, request.entity_id, {
@@ -662,15 +696,15 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
       await client.query(
         `UPDATE approval_request_steps
          SET status = 'skipped', is_active_step = FALSE, comment = 'تم الاكتفاء بموافقة أحد المعتمدين المتوازيين'
-         WHERE request_id = $1 AND revision_no = $2 AND step_order = $3 AND status = 'pending'`,
-        [request.id, request.revision_count, step.step_order]
+         WHERE request_id = $1 AND company_id = $2 AND revision_no = $3 AND step_order = $4 AND status = 'pending'`,
+        [request.id, companyId, request.revision_count, step.step_order]
       );
     } else {
       const remSameOrder = await client.query(
         `SELECT 1 FROM approval_request_steps
-         WHERE request_id = $1 AND revision_no = $2 AND step_order = $3 AND status = 'pending'
+         WHERE request_id = $1 AND company_id = $2 AND revision_no = $3 AND step_order = $4 AND status = 'pending'
          LIMIT 1`,
-        [request.id, request.revision_count, step.step_order]
+        [request.id, companyId, request.revision_count, step.step_order]
       );
       if (remSameOrder.rowCount) {
         const full = await ApprovalRequest.findById(client, companyId, request.id);
@@ -692,8 +726,8 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
         `UPDATE approval_requests
          SET status = 'approved', final_decision_by = $1, final_decision_at = NOW(),
              final_comment = $2, due_at = NULL
-         WHERE id = $3`,
-        [userId, comment, request.id]
+         WHERE id = $3 AND company_id = $4`,
+        [userId, comment, request.id, companyId]
       );
 
       await syncEntityDocument(client, companyId, request.entity_table, request.entity_id, {
@@ -742,15 +776,15 @@ const cancel = async (companyId, userId, requestId, comment = null, isOwner = fa
     await client.query(
       `UPDATE approval_request_steps
        SET status = 'cancelled', is_active_step = FALSE
-       WHERE request_id = $1 AND status IN ('pending', 'waiting')`,
-      [request.id]
+       WHERE request_id = $1 AND company_id = $2 AND status IN ('pending', 'waiting')`,
+      [request.id, companyId]
     );
 
     await client.query(
       `UPDATE approval_requests
        SET status = 'cancelled', final_decision_by = $1, final_decision_at = NOW(), final_comment = $2, due_at = NULL
-       WHERE id = $3`,
-      [userId, comment, request.id]
+       WHERE id = $3 AND company_id = $4`,
+      [userId, comment, request.id, companyId]
     );
 
     await client.query(

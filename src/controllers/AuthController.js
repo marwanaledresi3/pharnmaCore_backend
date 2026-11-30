@@ -1,11 +1,11 @@
-const {pool} = require('../config/pool');
+// controllers/AuthController.js
+const { pool } = require('../config/pool');
 const asyncHandler = require('../utils/asyncHandler');
 const ApiError = require('../errors/ApiError');
 const { signToken } = require('../utils/jwt');
 const passwordUtil = require('../utils/password');
 const User = require('../models/User');
 const companyBootstrapService = require('../services/companyBootstrapService');
-const Role = require('../models/Role');
 const Company = require('../models/Company');
 
 const registerCompany = asyncHandler(async (req, res) => {
@@ -15,8 +15,13 @@ const registerCompany = asyncHandler(async (req, res) => {
     await client.query('BEGIN');
 
     // 1) العملة
-    const cur = await client.query(`SELECT id FROM currencies WHERE code = $1`, [company.currency_code.toUpperCase()]);
-    if (!cur.rowCount) throw new ApiError(400, `Currency ${company.currency_code} not found`);
+    const cur = await client.query(
+      `SELECT id FROM currencies WHERE code = $1`,
+      [company.currency_code.toUpperCase()]
+    );
+    if (!cur.rowCount) {
+      throw new ApiError(400, `Currency ${company.currency_code} not found`);
+    }
     const currencyId = cur.rows[0].id;
 
     // 2) الشركة
@@ -44,10 +49,13 @@ const registerCompany = asyncHandler(async (req, res) => {
       user_type: 'internal',
     });
 
-    // 5) BOOTSTRAP — كل شيء تلقائي 🚀
+    // 5) BOOTSTRAP — تهيئة الحسابات، الأدوار، النشاط، الوحدات، والسنة المالية 🚀
     const { roles } = await companyBootstrapService.bootstrap(client, newCompany.id, {
       defaultCurrencyId: currencyId,
       createdBy: newUser.id,
+      industryId: company.industry_id || req.body.industry_id || null,
+      industryCode: company.industry_code || req.body.industry_code || 'commercial',
+      industryIds: company.industry_ids || req.body.industry_ids || [],
     });
 
     // 6) إسناد دور Owner للمستخدم
@@ -55,6 +63,17 @@ const registerCompany = asyncHandler(async (req, res) => {
       `INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)`,
       [newUser.id, roles['Owner'].id]
     );
+
+    // 7) جلب أكواد الوحدات المفعلة للشركة الجديدة
+    const modRes = await client.query(
+      `SELECT m.code
+       FROM company_modules cm
+       JOIN modules m ON m.id = cm.module_id
+       WHERE cm.company_id = $1 AND cm.is_enabled = TRUE AND m.is_active = TRUE
+       ORDER BY m.sort_order ASC`,
+      [newCompany.id]
+    );
+    const enabledModules = modRes.rows.map((r) => r.code);
 
     await client.query('COMMIT');
 
@@ -65,38 +84,43 @@ const registerCompany = asyncHandler(async (req, res) => {
         company: newCompany,
         user: newUser,
         roles: Object.keys(roles),
+        enabled_modules: enabledModules,
         token,
       },
     });
   } catch (err) {
     await client.query('ROLLBACK');
-    // console.error('createCompanyError:', err);
     throw err;
   } finally {
     client.release();
   }
 });
+
 /**
  * POST /auth/login
  */
 const login = asyncHandler(async (req, res) => {
   const { email, password } = req.body;
-  try{
+  try {
     const user = await User.findByEmail(email);
     if (!user) {
       throw new ApiError(401, 'Invalid credentials');
     }
-  if (!user.is_active) throw new ApiError(403, 'Account is inactive');
+    if (!user.is_active) {
+      throw new ApiError(403, 'Account is inactive');
+    }
     const ok = await passwordUtil.compare(password, user.password_hash);
-  if (!ok) throw new ApiError(401, 'Invalid credentials');
+    if (!ok) {
+      throw new ApiError(401, 'Invalid credentials');
+    }
 
-  await pool.query(`UPDATE users SET last_login = NOW() WHERE id = $1`, [user.id]);
-  delete user.password_hash;
+    await pool.query(`UPDATE users SET last_login = NOW() WHERE id = $1`, [user.id]);
+    delete user.password_hash;
 
-  const token = signToken({ sub: user.id, company_id: user.company_id });
-  res.json({ success: true, data: { user, token } });
+    const token = signToken({ sub: user.id, company_id: user.company_id });
+    res.json({ success: true, data: { user, token } });
   } catch (error) {
-    // console.log('Login error:', error);
+    if (error instanceof ApiError) throw error;
     throw new ApiError(500, 'Internal server error');
   }
 });
@@ -127,8 +151,8 @@ const me = asyncHandler(async (req, res) => {
     success: true,
     data: {
       ...user,
-      roles: roles.rows.map(r => r.name),      // ← مصفوفة أسماء: ["Owner", ...]
-      permissions: perms.rows.map(p => p.code), // ← مصفوفة أكواد: ["invoices.view", ...]
+      roles: roles.rows.map((r) => r.name),
+      permissions: perms.rows.map((p) => p.code),
     },
   });
 });
@@ -164,8 +188,6 @@ const externalLogin = asyncHandler(async (req, res) => {
   const ok = await passwordUtil.compare(password, user.password_hash);
   if (!ok) throw new ApiError(401, 'Invalid credentials');
 
-  // جلب بيانات العميل أو المورد المرتبط
-  const {pool} = require('../config/pool');
   let entity;
   const cust = await pool.query(
     `SELECT id, name, email, phone, address, credit_limit
@@ -191,5 +213,25 @@ const externalLogin = asyncHandler(async (req, res) => {
   res.json({ success: true, data: { user, entity, token } });
 });
 
-// أضفه إلى module.exports
-module.exports = { registerCompany, login, externalLogin, me, changePassword };
+/**
+ * GET /auth/industries
+ * جلب القطاعات والأنشطة التجارية المتاحة للعرض في شاشة تسجيل شركة جديدة
+ */
+const listPublicIndustries = asyncHandler(async (req, res) => {
+  const { rows } = await pool.query(
+    `SELECT id, code, name, name_en, description, icon
+     FROM industries
+     WHERE is_active = TRUE
+     ORDER BY sort_order ASC, name ASC`
+  );
+  res.json({ success: true, data: rows });
+});
+
+module.exports = {
+  registerCompany,
+  login,
+  externalLogin,
+  me,
+  changePassword,
+  listPublicIndustries,
+};

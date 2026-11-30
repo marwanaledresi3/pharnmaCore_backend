@@ -1,10 +1,14 @@
 const asyncHandler = require('../utils/asyncHandler');
 const ApiError = require('../errors/ApiError');
 const Warehouse = require('../models/Warehouse');
-const {pool} = require('../config/pool');
+const { pool } = require('../config/pool');
 
 const list = asyncHandler(async (req, res) => {
-  res.json({ success: true, data: await Warehouse.list(req.user.company_id) });
+  const { warehouse_type, is_active } = req.query;
+  res.json({
+    success: true,
+    data: await Warehouse.list(req.user.company_id, { warehouse_type, is_active }),
+  });
 });
 
 const getOne = asyncHandler(async (req, res) => {
@@ -36,8 +40,10 @@ const update = asyncHandler(async (req, res) => {
 
 const remove = asyncHandler(async (req, res) => {
   const check = await pool.query(
-    `SELECT 1 FROM product_batches WHERE warehouse_id = $1 AND quantity > 0 LIMIT 1`,
-    [req.params.id]
+    `SELECT 1 FROM product_batches
+     WHERE warehouse_id = $1 AND company_id = $2 AND quantity > 0
+     LIMIT 1`,
+    [req.params.id, req.user.company_id]
   );
   if (check.rowCount) throw new ApiError(400, 'Cannot delete warehouse with stock');
 

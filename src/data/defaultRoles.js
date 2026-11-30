@@ -6,7 +6,7 @@
  * ⚠️ عند تعديل دور: شغّل seed-roles.js أو seed-company.js --all
  * ⚠️ الأدوار is_system: true لا يمكن حذفها من الواجهة
  *
- * المجموع: 7 أدوار
+ * المجموع: 9 أدوار
  */
 module.exports = [
   // ═══════════════════════════════════════════════════════════
@@ -43,6 +43,8 @@ module.exports = [
       'currencies.view', 'currencies.create', 'currencies.update',
       'exchange_rates.view', 'exchange_rates.create', 'exchange_rates.update',
       'accounts.view', 'accounts.create', 'accounts.update',
+      'cost_centers.view', 'cost_centers.create', 'cost_centers.update',
+      'accounting_periods.view', 'accounting_periods.manage',
       'journal_entries.view', 'journal_entries.create', 'journal_entries.update', 'journal_entries.post', 'journal_entries.unpost',
       'cash_registers.view', 'cash_registers.create', 'cash_registers.update', 'cash_registers.delete',
       'cash_transfers.view', 'cash_transfers.create', 'cash_transfers.cancel',
@@ -70,6 +72,15 @@ module.exports = [
       'invoices.view', 'invoices.create', 'invoices.update', 'invoices.cancel',
       'returns.view', 'returns.create', 'returns.confirm', 'returns.cancel',
       'payments.view', 'payments.create', 'payments.update', 'payments.refund',
+
+      // الخدمات والعقود وأوامر العمل
+      'services.view',
+      'services.contracts.manage',
+      'services.contracts.bill',
+      'services.work_orders.manage',
+      'services.timesheets.approve',
+      'services.materials.issue',
+      'services.work_orders.invoice',
 
       // التقارير والمستندات و B2B
       'documents.view',
@@ -115,7 +126,7 @@ module.exports = [
   },
 
   // ═══════════════════════════════════════════════════════════
-  // 3) Accountant — محاسب (موجود + إضافة عرض HR)
+  // 3) Accountant — محاسب
   // ═══════════════════════════════════════════════════════════
   {
     name: 'Accountant',
@@ -128,6 +139,8 @@ module.exports = [
       'exchange_rates.view', 'exchange_rates.create', 'exchange_rates.update',
       'taxes.view',
       'accounts.view', 'accounts.create', 'accounts.update',
+      'cost_centers.view', 'cost_centers.create', 'cost_centers.update',
+      'accounting_periods.view',
       'journal_entries.view', 'journal_entries.create', 'journal_entries.update', 'journal_entries.post', 'journal_entries.unpost',
       'cash_registers.view', 'cash_registers.create', 'cash_registers.update',
       'cash_transfers.view', 'cash_transfers.create', 'cash_transfers.cancel',
@@ -138,14 +151,18 @@ module.exports = [
       'expenses.view', 'expenses.create', 'expenses.update',
       'notes.view', 'notes.create', 'notes.confirm', 'notes.cancel',
       'returns.view', 'returns.confirm',
+      'services.view',
+      'services.contracts.bill',
+      'services.timesheets.approve',
+      'services.work_orders.invoice',
       'documents.view',
       'reports.view', 'reports.view_financial', 'reports.view_sales', 'reports.view_purchases', 'reports.export',
       'notifications.view', 'notifications.mark',
 
       // ⬇️ HR (Accountant — عرض فقط + رواتب)
       'employees.view',
-      'payroll.view',           // لعرض كشوف الرواتب
-      'payroll_items.update',   // لتعديل البنود قبل الترحيل (اختياري)
+      'payroll.view',
+      'payroll_items.update',
       'payroll_items.bonus',
 
       'asset_categories.view',
@@ -171,14 +188,13 @@ module.exports = [
   },
 
   // ═══════════════════════════════════════════════════════════
-  // 4) HR Manager — 🆕 مدير موارد بشرية
+  // 4) HR Manager — مدير موارد بشرية
   // ═══════════════════════════════════════════════════════════
   {
     name: 'HR Manager',
     description: 'مدير الموارد البشرية — إدارة كاملة للموظفين والحضور والإجازات والرواتب',
     is_system: false,
     permissions: [
-      // عرض الشركة والإعدادات
       'companies.view',
       'branches.view',
       'settings.view',
@@ -186,7 +202,6 @@ module.exports = [
       'notifications.view', 'notifications.mark',
       'reports.view', 'reports.view_financial', 'reports.export',
 
-      // ⬇️ HR — إدارة كاملة
       'departments.view', 'departments.create', 'departments.update', 'departments.delete',
       'job_titles.view', 'job_titles.create', 'job_titles.update', 'job_titles.delete',
       'employees.view', 'employees.create', 'employees.update', 'employees.delete',
@@ -203,25 +218,23 @@ module.exports = [
       'approvals.view', 'approvals.request', 'approvals.decide', 'approvals.delegate',
     ],
   },
-  
 
   // ═══════════════════════════════════════════════════════════
-  // 5) Employee — 🆕 موظف (ذاتي فقط)
+  // 5) Employee — موظف (ذاتي فقط)
   // ═══════════════════════════════════════════════════════════
   {
     name: 'Employee',
     description: 'موظف — تسجيل حضوره وطلب إجازته وعرض قسيمة راتبه',
     is_system: false,
     permissions: [
-      // ⬇️ HR — ذاتي فقط (انظر ملاحظة أدناه)
-      'attendance.checkin',      // تسجيل حضوره
-      'attendance.checkout',     // تسجيل انصرافه
-      'attendance.view',         // عرض سجلاته (يُقيَّد بـ employee_id في الـ controller)
-      'leave_requests.create',   // طلب إجازة
-      'leave_requests.view',     // عرض طلباته (يُقيَّد بـ employee_id)
-      'leave_requests.cancel',   // إلغاء طلباته (يُقيَّد بـ employee_id)
-      'leave_balances.view',     // عرض رصيده (يُقيَّد بـ employee_id)
-      'payroll.view',            // عرض قسيمة راتبه (يُقيَّد)
+      'attendance.checkin',
+      'attendance.checkout',
+      'attendance.view',
+      'leave_requests.create',
+      'leave_requests.view',
+      'leave_requests.cancel',
+      'leave_balances.view',
+      'payroll.view',
       'notifications.view', 'notifications.mark',
 
       'custody.read',
@@ -257,7 +270,6 @@ module.exports = [
       'posts.view',
       'notifications.view', 'notifications.mark',
       'approvals.view', 'approvals.request',
-
     ],
   },
 

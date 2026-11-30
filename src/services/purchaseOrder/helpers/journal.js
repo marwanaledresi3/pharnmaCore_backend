@@ -42,17 +42,94 @@ function extractOrderAmounts(order) {
   return { rate, totalBase, taxBase, netBase };
 }
 
+/**
+ * يستخرج مركز تكلفة موحداً إن كان جميع البنود تشترك في نفس cost_center_id، أو يعود إلى المشروع / الافتراضي
+ */
+function resolveOrderCostCenterId(order) {
+  if (Array.isArray(order?.items) && order.items.length > 0) {
+    const itemCcIds = [...new Set(order.items.map((i) => i.cost_center_id).filter(Boolean))];
+    if (itemCcIds.length === 1) return itemCcIds[0];
+  }
+  return (
+    order?.project_cost_center_id ||
+    order?.default_cost_center_id ||
+    order?.cost_center_id ||
+    null
+  );
+}
+
+async function resolveProjectCostCenterId(client, companyId, projectId) {
+  if (!projectId) return null;
+  const res = await client.query(
+    `SELECT cost_center_id
+       FROM projects
+      WHERE id = $1 AND company_id = $2
+      LIMIT 1`,
+    [projectId, companyId]
+  );
+  return res.rows[0]?.cost_center_id || null;
+}
+
+/**
+ * يتحقق من أن الفترة المالية لتاريخ القيد ليست locked أو closed قبل الترحيل
+ */
+async function assertPeriodOpen(client, companyId, entryDate) {
+  if (!entryDate) return;
+
+  const res = await client.query(
+    `SELECT id, name, status
+       FROM accounting_periods
+      WHERE company_id = $1
+        AND $2::date BETWEEN start_date AND end_date
+      LIMIT 1`,
+    [companyId, entryDate]
+  );
+
+  const period = res.rows[0];
+  if (period && ['locked', 'closed'].includes(period.status)) {
+    throw new ApiError(
+      400,
+      `Cannot post journal entry into ${period.status} accounting period (${period.name})`
+    );
+  }
+}
+
 async function createBuyerJournalEntry(client, { order, companyId, userId }) {
   const accounts = await getBuyerAccounts(client, companyId);
   const { rate, totalBase, taxBase, netBase } = extractOrderAmounts(order);
+  let costCenterId = resolveOrderCostCenterId(order);
+
+  if (!costCenterId && order?.project_id) {
+    costCenterId = await resolveProjectCostCenterId(client, companyId, order.project_id);
+  }
+
+  await assertPeriodOpen(client, companyId, order.order_date);
 
   const lines = [
-    { account_id: accounts.inventory, debit: netBase, credit: 0, description: 'استلام مخزون' },
+    {
+      account_id: accounts.inventory,
+      cost_center_id: costCenterId,
+      debit: netBase,
+      credit: 0,
+      description: 'استلام مخزون',
+    },
   ];
   if (taxBase > 0) {
-    lines.push({ account_id: accounts.vat_input, debit: taxBase, credit: 0, description: 'ضريبة مدخلات' });
+    lines.push({
+      account_id: accounts.vat_input,
+      cost_center_id: costCenterId,
+      debit: taxBase,
+      credit: 0,
+      description: 'ضريبة مدخلات',
+    });
   }
-  lines.push({ account_id: accounts.payable, debit: 0, credit: totalBase, description: `أمر شراء ${order.order_number} [rate=${rate}]` });
+  lines.push({
+    account_id: accounts.payable,
+    cost_center_id: null,
+    debit: 0,
+    credit: totalBase,
+    description: `أمر شراء ${order.order_number} [rate=${rate}]`,
+  });
 
   assertBalanced(lines, `buyer:${order.order_number}`);
 
@@ -61,6 +138,7 @@ async function createBuyerJournalEntry(client, { order, companyId, userId }) {
     description: `قيد أمر شراء ${order.order_number}`,
     source_type: 'purchase',
     source_id: order.id,
+    project_id: order.project_id || null,
     created_by: userId,
     lines,
   });
@@ -72,13 +150,34 @@ async function createBuyerJournalEntry(client, { order, companyId, userId }) {
 async function createSupplierJournalEntries(client, { order, salesInvoice, inventory, userId }) {
   const accounts = await getSupplierAccounts(client, order.supplier_company_id);
   const { rate, totalBase, taxBase, netBase } = extractOrderAmounts(order);
+  const costCenterId = resolveOrderCostCenterId(order);
+
+  await assertPeriodOpen(client, order.supplier_company_id, order.order_date);
 
   const salesLines = [
-    { account_id: accounts.receivable, debit: totalBase, credit: 0, description: `ذمم مدينة — فاتورة ${salesInvoice.invoice_number}` },
-    { account_id: accounts.sales_revenue, debit: 0, credit: netBase, description: 'إيرادات مبيعات' },
+    {
+      account_id: accounts.receivable,
+      cost_center_id: null,
+      debit: totalBase,
+      credit: 0,
+      description: `ذمم مدينة — فاتورة ${salesInvoice.invoice_number}`,
+    },
+    {
+      account_id: accounts.sales_revenue,
+      cost_center_id: costCenterId,
+      debit: 0,
+      credit: netBase,
+      description: 'إيرادات مبيعات',
+    },
   ];
   if (taxBase > 0) {
-    salesLines.push({ account_id: accounts.vat_output, debit: 0, credit: taxBase, description: 'ضريبة مخرجات' });
+    salesLines.push({
+      account_id: accounts.vat_output,
+      cost_center_id: costCenterId,
+      debit: 0,
+      credit: taxBase,
+      description: 'ضريبة مخرجات',
+    });
   }
 
   assertBalanced(salesLines, `supplier-sales:${order.order_number}`);
@@ -101,8 +200,20 @@ async function createSupplierJournalEntries(client, { order, salesInvoice, inven
 
   if (cogsBase > 0) {
     const cogsLines = [
-      { account_id: accounts.cogs, debit: cogsBase, credit: 0, description: 'تكلفة مبيعات' },
-      { account_id: accounts.inventory, debit: 0, credit: cogsBase, description: 'خروج مخزون' },
+      {
+        account_id: accounts.cogs,
+        cost_center_id: costCenterId,
+        debit: cogsBase,
+        credit: 0,
+        description: 'تكلفة مبيعات',
+      },
+      {
+        account_id: accounts.inventory,
+        cost_center_id: costCenterId,
+        debit: 0,
+        credit: cogsBase,
+        description: 'خروج مخزون',
+      },
     ];
 
     assertBalanced(cogsLines, `supplier-cogs:${order.order_number}`);
@@ -127,4 +238,9 @@ async function createSupplierJournalEntries(client, { order, salesInvoice, inven
   };
 }
 
-module.exports = { createBuyerJournalEntry, createSupplierJournalEntries, extractOrderAmounts, assertBalanced };
+module.exports = {
+  createBuyerJournalEntry,
+  createSupplierJournalEntries,
+  extractOrderAmounts,
+  assertBalanced,
+};

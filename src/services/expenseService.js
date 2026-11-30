@@ -33,6 +33,21 @@ const todayDb = async (client) => {
 
 const paymentReferenceForExpense = (expenseId) => `EXP:${expenseId}`;
 
+async function resolveProjectContext(client, companyId, projectId) {
+  if (!projectId) return null;
+  const r = await client.query(
+    `SELECT id, project_number, name, cost_center_id, status
+     FROM projects
+     WHERE id = $1 AND company_id = $2
+     LIMIT 1`,
+    [projectId, companyId]
+  );
+  if (!r.rowCount) {
+    throw new ApiError(400, 'المشروع المحدد غير موجود ضمن المنشأة');
+  }
+  return r.rows[0];
+}
+
 async function resolvePayableAccount(client, companyId) {
   for (const code of ['2110', '211']) {
     const r = await client.query(
@@ -135,6 +150,9 @@ async function _postExpense(client, companyId, userId, exp, { bankAccountId = nu
   const creditBase = round2(amountBase - paidBase);
   const isCredit = exp.payment_type === 'credit' || exp.payment_type === 'partial';
 
+  const projectCtx = exp.project_id ? await resolveProjectContext(client, companyId, exp.project_id) : null;
+  const costCenterId = projectCtx?.cost_center_id || null;
+
   const payableAccountId = isCredit ? await resolvePayableAccount(client, companyId) : null;
   const method = exp.payment_method || 'cash';
 
@@ -158,13 +176,15 @@ async function _postExpense(client, companyId, userId, exp, { bankAccountId = nu
     amountBase,
     paidBase,
     creditBase,
-    description: exp.description,
-  });
+    description: projectCtx ? `${exp.description} (${projectCtx.project_number})` : exp.description,
+  }).map((l) => (costCenterId ? { ...l, cost_center_id: costCenterId } : l));
   assertBalanced(lines, 'في المصروف');
 
   const entry = await JournalEntry.create(client, companyId, {
     entry_date: exp.expense_date,
-    description: `مصروف - ${exp.description}`,
+    description: projectCtx
+      ? `مصروف مشروع ${projectCtx.name} - ${exp.description}`
+      : `مصروف - ${exp.description}`,
     source_type: 'expense',
     source_id: exp.id,
     created_by: userId,
@@ -254,6 +274,10 @@ const create = async (companyId, userId, payload) => {
     if (!acc.rowCount) throw new ApiError(400, 'Expense account not found or inactive');
     const expenseAccountId = acc.rows[0].id;
 
+    const projectCtx = payload.project_id
+      ? await resolveProjectContext(client, companyId, payload.project_id)
+      : null;
+
     const paymentType = payload.payment_type || 'cash';
     if (!['cash', 'credit', 'partial'].includes(paymentType)) throw new ApiError(400, 'نوع الدفع غير صحيح');
 
@@ -280,6 +304,7 @@ const create = async (companyId, userId, payload) => {
       expense_category: payload.expense_category || 'other',
       expense_account_id: expenseAccountId,
       supplier_id: payload.supplier_id || null,
+      project_id: projectCtx ? projectCtx.id : null,
       description: payload.description,
       amount: amt,
       currency_id: payload.currency_id,
@@ -314,6 +339,7 @@ const create = async (companyId, userId, payload) => {
           payment_type: expRow.payment_type,
           category: expRow.expense_category,
           metadata: {
+            project_id: expRow.project_id || null,
             bank_account_id: payload.bank_account_id || null,
             cash_register_id: payload.cash_register_id || null,
           },
@@ -382,6 +408,7 @@ const submit = async (companyId, userId, expenseId, payload = {}) => {
         payment_type: exp.payment_type,
         category: exp.expense_category,
         metadata: {
+          project_id: exp.project_id || null,
           bank_account_id: payload.bank_account_id || null,
           cash_register_id: exp.cash_register_id || null,
         },
@@ -627,6 +654,7 @@ const cancel = async (companyId, userId, expenseId) => {
 
       const reversedLines = original.lines.map((l) => ({
         account_id: l.account_id,
+        cost_center_id: l.cost_center_id || null,
         debit: Number(l.credit),
         credit: Number(l.debit),
         description: `إلغاء: ${l.description || ''}`,
@@ -656,6 +684,7 @@ const cancel = async (companyId, userId, expenseId) => {
       if (original?.lines?.length) {
         const reversedLines = original.lines.map((l) => ({
           account_id: l.account_id,
+          cost_center_id: l.cost_center_id || null,
           debit: Number(l.credit),
           credit: Number(l.debit),
           description: `إلغاء دفعة: ${l.description || ''}`,

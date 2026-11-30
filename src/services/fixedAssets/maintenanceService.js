@@ -16,12 +16,54 @@ async function setAuditContext(client, companyId, userId) {
   }
 }
 
+async function assertCostCenterValid(client, companyId, costCenterId) {
+  if (!costCenterId) return;
+
+  const res = await client.query(
+    `SELECT id, is_active
+       FROM cost_centers
+      WHERE id = $1 AND company_id = $2
+      LIMIT 1`,
+    [costCenterId, companyId]
+  );
+
+  if (!res.rowCount) {
+    throw new ApiError(400, 'مركز التكلفة (cost_center_id) غير موجود في هذه الشركة');
+  }
+  if (res.rows[0].is_active === false) {
+    throw new ApiError(400, 'مركز التكلفة (cost_center_id) غير نشط');
+  }
+}
+
+async function assertPeriodOpen(client, companyId, entryDate) {
+  if (!entryDate) return;
+
+  const res = await client.query(
+    `SELECT id, name, status
+       FROM accounting_periods
+      WHERE company_id = $1
+        AND $2::date BETWEEN start_date AND end_date
+      LIMIT 1`,
+    [companyId, entryDate]
+  );
+
+  const period = res.rows[0];
+  if (period && ['locked', 'closed'].includes(period.status)) {
+    throw new ApiError(
+      400,
+      `لا يمكن ترحيل قيد الصيانة في فترة مالية ${period.status} (${period.name})`
+    );
+  }
+}
+
 const createMaintenance = async (companyId, userId, assetId, payload) => {
   const {
     maintenance_date,
-    maintenance_type = 'routine', // routine | repair | upgrade | inspection
+    maintenance_type = 'routine', // routine | repair | upgrade | inspection | overhaul
     cost = 0,
     is_capitalized = false,
+    capitalize = false,
+    cost_center_id = undefined,
     payment_account_id = null,
     expense_account_id = null,
     supplier_id = null,
@@ -30,6 +72,7 @@ const createMaintenance = async (companyId, userId, assetId, payload) => {
     set_under_maintenance = false,
   } = payload;
 
+  const isCap = Boolean(is_capitalized || capitalize);
   const costNum = round2(cost);
   if (!Number.isFinite(costNum) || costNum < 0) {
     throw new ApiError(400, 'تكلفة الصيانة يجب أن تكون 0 أو أكبر');
@@ -49,8 +92,16 @@ const createMaintenance = async (companyId, userId, assetId, payload) => {
     transactionStarted = true;
     await setAuditContext(client, companyId, userId);
 
+    if (cost_center_id !== undefined && cost_center_id !== null) {
+      await assertCostCenterValid(client, companyId, cost_center_id);
+    }
+
+    if (costNum > 0) {
+      await assertPeriodOpen(client, companyId, mDate);
+    }
+
     const lockRes = await client.query(
-      `SELECT fa.*, ac.asset_account_id, ac.depreciation_account_id
+      `SELECT fa.*, ac.asset_account_id, ac.depreciation_expense_account_id
        FROM fixed_assets fa
        LEFT JOIN asset_categories ac ON ac.id = fa.category_id
        WHERE fa.id = $1 AND fa.company_id = $2
@@ -62,6 +113,9 @@ const createMaintenance = async (companyId, userId, assetId, payload) => {
     if (['disposed', 'sold', 'written_off'].includes(asset.status)) {
       throw new ApiError(400, 'لا يمكن تسجيل صيانة لأصل مستبعد أو مباع أو مشطوب');
     }
+
+    const effectiveCostCenterId =
+      cost_center_id !== undefined ? cost_center_id : (asset.cost_center_id || null);
 
     let journalEntryId = null;
 
@@ -77,21 +131,23 @@ const createMaintenance = async (companyId, userId, assetId, payload) => {
         'في تسجيل صيانة أصل ثابت'
       );
 
-      const debitAccountId = is_capitalized
+      const debitAccountId = isCap
         ? (asset.asset_account_id || accMap['1211'])
-        : (expense_account_id || asset.depreciation_account_id || accMap['5250']);
+        : (expense_account_id || asset.depreciation_expense_account_id || accMap['5250']);
 
       const lines = [
         {
           account_id: debitAccountId,
+          cost_center_id: effectiveCostCenterId,
           debit: costNum,
           credit: 0,
-          description: is_capitalized
+          description: isCap
             ? `رسملة صيانة/تطوير أصل ${asset.asset_number}`
             : `صيانة أصل ثابت ${asset.asset_number}`,
         },
         {
           account_id: payment_account_id,
+          cost_center_id: effectiveCostCenterId,
           debit: 0,
           credit: costNum,
           description: `سداد/التزام صيانة أصل ${asset.asset_number}`,
@@ -113,13 +169,16 @@ const createMaintenance = async (companyId, userId, assetId, payload) => {
       await JournalEntry.post(client, companyId, je.id, userId);
       journalEntryId = je.id;
 
-      if (is_capitalized) {
+      if (isCap) {
         const newCost = round2(Number(asset.purchase_cost || 0) + costNum);
+        const newBookValue = round2(newCost - Number(asset.accumulated_depreciation || 0));
         await client.query(
           `UPDATE fixed_assets
-           SET purchase_cost = $1
-           WHERE id = $2 AND company_id = $3`,
-          [newCost, asset.id, companyId]
+           SET purchase_cost = $1,
+               book_value = $2,
+               updated_at = NOW()
+           WHERE id = $3 AND company_id = $4`,
+          [newCost, newBookValue, asset.id, companyId]
         );
       }
     }
@@ -139,7 +198,7 @@ const createMaintenance = async (companyId, userId, assetId, payload) => {
         maintenance_type,
         String(description).trim(),
         costNum,
-        Boolean(is_capitalized),
+        isCap,
         supplier_id || null,
         journalEntryId,
         next_due_date || null,
@@ -149,7 +208,7 @@ const createMaintenance = async (companyId, userId, assetId, payload) => {
 
     if (set_under_maintenance && asset.status === 'active') {
       await client.query(
-        `UPDATE fixed_assets SET status = 'under_maintenance'
+        `UPDATE fixed_assets SET status = 'under_maintenance', updated_at = NOW()
          WHERE id = $1 AND company_id = $2`,
         [asset.id, companyId]
       );
@@ -179,13 +238,17 @@ const createMaintenance = async (companyId, userId, assetId, payload) => {
   }
 };
 
-const listMaintenances = async (companyId, { asset_id, date_from, date_to } = {}) => {
+const listMaintenances = async (companyId, { asset_id, cost_center_id, date_from, date_to } = {}) => {
   const params = [companyId];
   const conds = ['am.company_id = $1'];
 
   if (asset_id) {
     params.push(asset_id);
     conds.push(`am.asset_id = $${params.length}`);
+  }
+  if (cost_center_id) {
+    params.push(cost_center_id);
+    conds.push(`fa.cost_center_id = $${params.length}`);
   }
   if (date_from) {
     params.push(date_from);
@@ -200,7 +263,8 @@ const listMaintenances = async (companyId, { asset_id, date_from, date_to } = {}
     `SELECT
        am.*,
        fa.asset_number,
-       fa.name AS asset_name
+       fa.name AS asset_name,
+       fa.cost_center_id
      FROM asset_maintenance am
      JOIN fixed_assets fa ON fa.id = am.asset_id
      WHERE ${conds.join(' AND ')}

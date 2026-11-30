@@ -73,6 +73,7 @@ const createFromOrder = async (companyId, userId, orderId, { due_date } = {}) =>
       reference_type: 'sales_order',
       reference_id: orderId,
       customer_id: order.customer_id,
+      project_id: order.project_id || null,
       invoice_date: new Date().toISOString().slice(0, 10),
       due_date: finalDueDate,
       currency_id: order.currency_id,
@@ -143,6 +144,7 @@ const createFromPurchaseOrder = async (companyId, userId, orderId, { due_date } 
       reference_type: 'purchase_order',
       reference_id: orderId,
       supplier_id: order.supplier_id,
+      project_id: order.project_id || null,
       invoice_date: new Date().toISOString().slice(0, 10),
       due_date: finalDueDate,
       currency_id: order.currency_id,
@@ -177,7 +179,7 @@ const createFromPurchaseOrder = async (companyId, userId, orderId, { due_date } 
 };
 
 // ═══════════════════════════════════════════════════════════════
-// 3) 🆕 من Delivery Note — محصّن
+// 3) من Delivery Note — محصّن
 // ═══════════════════════════════════════════════════════════════
 
 const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_date } = {}) => {
@@ -214,10 +216,12 @@ const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_d
 
     // ─── 3) جلب البنود ───
     const itemsRes = await client.query(
-      `SELECT * FROM delivery_note_items
-       WHERE delivery_note_id = $1
-       ORDER BY sort_order ASC, created_at ASC`,
-      [deliveryNoteId]
+      `SELECT dni.*
+       FROM delivery_note_items dni
+       JOIN delivery_notes dn ON dn.id = dni.delivery_note_id
+       WHERE dni.delivery_note_id = $1 AND dn.company_id = $2
+       ORDER BY dni.sort_order ASC, dni.created_at ASC`,
+      [deliveryNoteId, companyId]
     );
     if (itemsRes.rowCount === 0) {
       throw new ApiError(400, 'Delivery note has no items');
@@ -282,7 +286,6 @@ const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_d
       },
     ];
 
-    // ✅ assertBalanced قبل الإنشاء
     assertBalanced(journalLines, 'في فاتورة المذكرة');
 
     const je = await JournalEntry.create(client, companyId, {
@@ -290,11 +293,11 @@ const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_d
       description: `فاتورة بيع من مذكرة تسليم ${dn.delivery_number}`,
       source_type: 'sales_invoice',
       source_id: null,
+      project_id: dn.project_id || null,
       created_by: userId,
       lines: journalLines,
     });
 
-    // ✅ verify بعد الإنشاء
     await verifyJournalEntry(client, je.id, 'في فاتورة المذكرة');
 
     // ─── 9) إنشاء الفاتورة ───
@@ -303,6 +306,7 @@ const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_d
       reference_type: 'delivery_note',
       reference_id: deliveryNoteId,
       customer_id: dn.customer_id,
+      project_id: dn.project_id || null,
       invoice_date: new Date().toISOString().slice(0, 10),
       due_date: finalDueDate,
       currency_id: currencyId,
@@ -329,13 +333,14 @@ const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_d
       const qty = Number(item.quantity);
       const price = Number(item.unit_price || 0);
       const lineTotal = round2(qty * price);
+      const costCenterId = item.cost_center_id || dn.cost_center_id || null;
 
       const ins = await client.query(
         `INSERT INTO invoice_items
           (invoice_id, product_id, description, quantity, unit_price,
            net_unit_price, discount_rate, discount_amount, tax_rate, tax_amount,
-           line_total, batch_id, sort_order, conversion_factor)
-         VALUES ($1, $2, $3, $4, $5, $5, 0, 0, 0, 0, $6, $7, $8, 1)
+           line_total, batch_id, sort_order, conversion_factor, cost_center_id)
+         VALUES ($1, $2, $3, $4, $5, $5, 0, 0, 0, 0, $6, $7, $8, 1, $9)
          RETURNING id`,
         [
           invoice.id,
@@ -346,6 +351,7 @@ const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_d
           lineTotal,
           item.batch_id,
           i,
+          costCenterId,
         ]
       );
       if (!ins.rowCount) {
@@ -376,6 +382,7 @@ const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_d
       reference_type: 'delivery_note',
       reference_id: deliveryNoteId,
       customer_id: dn.customer_id,
+      project_id: dn.project_id || null,
       invoice_date: new Date().toISOString().slice(0, 10),
       due_date: finalDueDate,
       subtotal,
@@ -449,7 +456,6 @@ const cancel = async (companyId, userId, id) => {
         description: `إلغاء: ${l.description || ''}`,
       }));
 
-      // ✅ assertBalanced
       assertBalanced(reversedLines, 'في عكس قيد الفاتورة');
 
       const reverse = await JournalEntry.create(client, companyId, {
@@ -461,7 +467,6 @@ const cancel = async (companyId, userId, id) => {
         lines: reversedLines,
       });
 
-      // ✅ verify
       await verifyJournalEntry(client, reverse.id, 'في عكس قيد الفاتورة');
 
       await JournalEntry.post(client, companyId, reverse.id, userId);
@@ -499,6 +504,32 @@ const cancel = async (companyId, userId, id) => {
       if (!upd.rowCount) {
         console.warn(
           `[invoice.cancel] Failed to reset delivery_note ${inv.reference_id} — may have been modified`
+        );
+      }
+    } else if (inv.reference_type === 'service_contract' && inv.reference_id) {
+      const upd = await client.query(
+        `UPDATE contract_billing_schedules
+         SET status = 'scheduled', invoice_id = NULL, journal_entry_id = NULL
+         WHERE id = $1 AND company_id = $2 AND status = 'invoiced'
+         RETURNING id`,
+        [inv.reference_id, companyId]
+      );
+      if (!upd.rowCount) {
+        console.warn(
+          `[invoice.cancel] Failed to reset contract_billing_schedule ${inv.reference_id} — may have been modified`
+        );
+      }
+    } else if (inv.reference_type === 'work_order' && inv.reference_id) {
+      const upd = await client.query(
+        `UPDATE work_orders
+         SET status = 'completed', invoice_id = NULL, revenue_journal_entry_id = NULL
+         WHERE id = $1 AND company_id = $2 AND status = 'invoiced'
+         RETURNING id`,
+        [inv.reference_id, companyId]
+      );
+      if (!upd.rowCount) {
+        console.warn(
+          `[invoice.cancel] Failed to reset work_order ${inv.reference_id} — may have been modified`
         );
       }
     }

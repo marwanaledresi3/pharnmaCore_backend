@@ -17,7 +17,17 @@ router.use(authenticate, requireCompany);
 
 const STATUSES = ['unpaid', 'partial', 'paid', 'cancelled'];
 const INVOICE_TYPES = ['sales', 'purchase'];
-const REFERENCE_TYPES = ['sales_order', 'purchase_order', 'delivery_note'];
+const REFERENCE_TYPES = [
+  'sales_order',
+  'purchase_order',
+  'delivery_note',
+  'manual',
+  'other',
+  'service_contract',
+  'work_order',
+  'progress_claim',
+  'subcontractor_bill',
+];
 
 // ═══════════════════════════════════════════════════════════════════════════
 // GET /invoices — قائمة
@@ -48,10 +58,13 @@ const REFERENCE_TYPES = ['sales_order', 'purchase_order', 'delivery_note'];
  *         name: supplier_id
  *         schema: { type: string, format: uuid }
  *       - in: query
+ *         name: project_id
+ *         schema: { type: string, format: uuid }
+ *       - in: query
  *         name: reference_type
  *         schema:
  *           type: string
- *           enum: [sales_order, purchase_order, delivery_note]
+ *           enum: [sales_order, purchase_order, delivery_note, manual, other, service_contract, work_order, progress_claim, subcontractor_bill]
  *       - in: query
  *         name: date_from
  *         schema: { type: string, format: date }
@@ -108,6 +121,7 @@ router.get(
     query('invoice_type').optional().isIn(INVOICE_TYPES),
     query('customer_id').optional().isUUID(),
     query('supplier_id').optional().isUUID(),
+    query('project_id').optional().isUUID(),
     query('reference_type').optional().isIn(REFERENCE_TYPES),
     query('date_from').optional().isISO8601(),
     query('date_to').optional().isISO8601(),

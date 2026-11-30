@@ -72,11 +72,22 @@ async function createPurchaseInvoiceForBuyer(client, { order, userId }) {
 
   const inv = await client.query(
     `INSERT INTO invoices
-       (company_id, invoice_number, invoice_type, reference_type, reference_id, supplier_id,
+       (company_id, invoice_number, invoice_type, reference_type, reference_id, supplier_id, project_id,
         invoice_date, due_date, currency_id, exchange_rate, total, paid_amount, status, journal_entry_id)
-     VALUES ($1, $2, 'purchase', 'purchase_order', $3, $4, $5, $6, $7, $8, $9, 0, 'unpaid', NULL)
+     VALUES ($1, $2, 'purchase', 'purchase_order', $3, $4, $5, $6, $7, $8, $9, $10, 0, 'unpaid', NULL)
      RETURNING id, invoice_number`,
-    [order.company_id, invoiceNumber, order.id, order.supplier_id, order.order_date, order.due_date || order.order_date, order.currency_id, Number(order.exchange_rate) || 1, totalNum]
+    [
+      order.company_id,
+      invoiceNumber,
+      order.id,
+      order.supplier_id,
+      order.project_id || null,
+      order.order_date,
+      order.due_date || order.order_date,
+      order.currency_id,
+      Number(order.exchange_rate) || 1,
+      totalNum,
+    ]
   );
   const invoiceId = inv.rows[0].id;
 

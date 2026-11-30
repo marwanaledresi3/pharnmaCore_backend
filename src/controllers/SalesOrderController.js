@@ -8,6 +8,7 @@ const list = asyncHandler(async (req, res) => {
   const {
     status,
     customer_id,
+    project_id,
     warehouse_id,
     cash_register_id,
     date_from,
@@ -21,6 +22,7 @@ const list = asyncHandler(async (req, res) => {
   const data = await SalesOrder.list(req.user.company_id, {
     status,
     customer_id,
+    project_id,
     warehouse_id,
     cash_register_id,
     date_from,
@@ -81,7 +83,6 @@ const submit = asyncHandler(async (req, res) => {
   );
   res.json({ success: true, data: result });
 });
-
 
 module.exports = {
   list,

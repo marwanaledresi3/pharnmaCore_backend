@@ -9,6 +9,13 @@ const depreciationService = require('../services/fixedAssets/depreciationService
 const maintenanceService = require('../services/fixedAssets/maintenanceService');
 const disposalService = require('../services/fixedAssets/disposalService');
 
+async function setAuditContext(client, companyId, userId) {
+  await client.query(`SELECT set_config('app.company_id', $1, true)`, [companyId]);
+  if (userId) {
+    await client.query(`SELECT set_config('app.user_id', $1, true)`, [userId]);
+  }
+}
+
 // Categories
 const listCategories = asyncHandler(async (req, res) => {
   const data = await AssetCategory.list(req.user.company_id, req.query);
@@ -25,6 +32,7 @@ const createCategory = asyncHandler(async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await setAuditContext(client, req.user.company_id, req.user.id);
     const created = await AssetCategory.create(client, req.user.company_id, req.body);
     await client.query('COMMIT');
     res.status(201).json({ success: true, data: created });
@@ -40,6 +48,7 @@ const updateCategory = asyncHandler(async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await setAuditContext(client, req.user.company_id, req.user.id);
     const updated = await AssetCategory.update(client, req.user.company_id, req.params.id, req.body);
     if (!updated) throw new ApiError(404, 'تصنيف الأصل غير موجود');
     await client.query('COMMIT');
@@ -56,6 +65,7 @@ const deleteCategory = asyncHandler(async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await setAuditContext(client, req.user.company_id, req.user.id);
     const ok = await AssetCategory.delete(client, req.user.company_id, req.params.id);
     if (!ok) throw new ApiError(404, 'تصنيف الأصل غير موجود');
     await client.query('COMMIT');
@@ -70,7 +80,27 @@ const deleteCategory = asyncHandler(async (req, res) => {
 
 // Assets
 const listAssets = asyncHandler(async (req, res) => {
-  const data = await FixedAsset.list(req.user.company_id, req.query);
+  const {
+    category_id,
+    branch_id,
+    department_id,
+    cost_center_id,
+    status,
+    search,
+    page,
+    limit,
+  } = req.query;
+
+  const data = await FixedAsset.list(req.user.company_id, {
+    category_id,
+    branch_id,
+    department_id,
+    cost_center_id,
+    status,
+    search,
+    page,
+    limit,
+  });
   res.json({ success: true, data });
 });
 
@@ -111,7 +141,6 @@ const runDepreciation = asyncHandler(async (req, res) => {
   res.status(201).json({ success: true, data });
 });
 
-
 // Maintenance
 const listMaintenances = asyncHandler(async (req, res) => {
   const data = await maintenanceService.listMaintenances(req.user.company_id, req.query);
@@ -147,6 +176,7 @@ const disposeAsset = asyncHandler(async (req, res) => {
   );
   res.status(201).json({ success: true, data });
 });
+
 module.exports = {
   listCategories,
   getCategoryById,

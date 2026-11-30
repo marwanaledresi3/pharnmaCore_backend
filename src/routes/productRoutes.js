@@ -19,6 +19,9 @@ router.use(authenticate, requireCompany);
 const PRODUCT_TYPES = [
   'drug', 'supplement', 'cosmetic', 'food', 'device', 'herbal', 'veterinary', 'other',
 ];
+const ITEM_TYPES = [
+  'stockable', 'service', 'raw_material', 'semi_finished', 'finished_good', 'consumable',
+];
 const PRICING_POLICIES = ['fixed', 'auto_markup'];
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -31,6 +34,11 @@ const createRules = [
   body('sku').optional().isString().trim().isLength({ max: 50 }),
   body('barcode').optional().isString().trim().isLength({ max: 100 }),
   body('category').optional().isString().trim().isLength({ max: 100 }),
+  body('item_type').optional().isIn(ITEM_TYPES),
+  body('track_inventory').optional().isBoolean(),
+  body('track_batches').optional().isBoolean(),
+  body('track_expiry').optional().isBoolean(),
+  body('standard_cost').optional({ nullable: true }).isFloat({ min: 0 }),
   body('cost_price').optional().isFloat({ min: 0 }),
   body('selling_price').optional().isFloat({ min: 0 }),
   body('profit_margin').optional().isFloat({ min: 0 }),
@@ -80,6 +88,11 @@ const updateRules = [
   body('name').optional().isString().trim().isLength({ max: 200 }),
   body('unit').optional().isString().trim().isLength({ max: 30 }),
   body('category').optional({ nullable: true }).isString().trim().isLength({ max: 100 }),
+  body('item_type').optional().isIn(ITEM_TYPES),
+  body('track_inventory').optional().isBoolean(),
+  body('track_batches').optional().isBoolean(),
+  body('track_expiry').optional().isBoolean(),
+  body('standard_cost').optional({ nullable: true }).isFloat({ min: 0 }),
   body('cost_price').optional().isFloat({ min: 0 }),
   body('selling_price').optional().isFloat({ min: 0 }),
   body('profit_margin').optional().isFloat({ min: 0 }),
@@ -114,6 +127,14 @@ const updateRules = [
  *         name: is_active
  *         schema: { type: string, enum: ['true', 'false'] }
  *       - in: query
+ *         name: item_type
+ *         schema:
+ *           type: string
+ *           enum: [stockable, service, raw_material, semi_finished, finished_good, consumable]
+ *       - in: query
+ *         name: track_inventory
+ *         schema: { type: string, enum: ['true', 'false'] }
+ *       - in: query
  *         name: product_type
  *         schema:
  *           type: string
@@ -139,6 +160,8 @@ router.get(
   [
     query('search').optional().isString().trim().isLength({ max: 200 }),
     query('is_active').optional().isIn(['true', 'false']),
+    query('item_type').optional().isIn(ITEM_TYPES),
+    query('track_inventory').optional().isIn(['true', 'false']),
     query('product_type').optional().isIn(PRODUCT_TYPES),
     query('has_global_link').optional().isIn(['true', 'false']),
     query('page').optional().isInt({ min: 1 }),
@@ -178,6 +201,11 @@ router.get(
  *   post:
  *     summary: إنشاء منتج جديد
  *     description: |
+ *       **التصنيف والتتبع:**
+ *       - `item_type`: `stockable` | `service` | `raw_material` | `semi_finished` | `finished_good` | `consumable`.
+ *       - `track_inventory`, `track_batches`, `track_expiry`: أعلام التتبع (تُعطّل تلقائياً عند `item_type = 'service'`).
+ *       - `standard_cost`: التكلفة المعيارية (>= 0).
+ *
  *       **الوحدات:**
  *       - `base_unit_id`: الوحدة الأساسية.
  *       - `units[]`: الوحدات الفرعية مع `conversion_factor`.
@@ -206,6 +234,17 @@ router.get(
  *                 type: string
  *               barcode:
  *                 type: string
+ *               item_type:
+ *                 type: string
+ *                 enum: [stockable, service, raw_material, semi_finished, finished_good, consumable]
+ *               track_inventory:
+ *                 type: boolean
+ *               track_batches:
+ *                 type: boolean
+ *               track_expiry:
+ *                 type: boolean
+ *               standard_cost:
+ *                 type: number
  *               cost_price:
  *                 type: number
  *               selling_price:
@@ -308,6 +347,13 @@ router.get(
  *             properties:
  *               name: { type: string }
  *               unit: { type: string }
+ *               item_type:
+ *                 type: string
+ *                 enum: [stockable, service, raw_material, semi_finished, finished_good, consumable]
+ *               track_inventory: { type: boolean }
+ *               track_batches: { type: boolean }
+ *               track_expiry: { type: boolean }
+ *               standard_cost: { type: number }
  *               cost_price: { type: number }
  *               selling_price: { type: number }
  *               markup_percentage: { type: number }

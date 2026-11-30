@@ -36,6 +36,7 @@ const QR_MODES = ['authenticated', 'public', 'both'];
 const createRules = [
   body('supplier_id').isUUID(),
   body('currency_id').isUUID(),
+  body('project_id').optional({ nullable: true }).isUUID(),
   body('cash_register_id').optional({ nullable: true }).isUUID(),
   body('order_date').optional().isISO8601(),
   body('exchange_rate').optional().isFloat({ gt: 0 }),
@@ -83,6 +84,7 @@ const listRules = [
   query('supplier_id').optional().isUUID(),
   query('supplier_company_id').optional().isUUID(),
   query('cash_register_id').optional({ nullable: true }).isUUID(),
+  query('project_id').optional().isUUID(),
   query('date_from').optional().isISO8601(),
   query('date_to').optional().isISO8601(),
   query('payment_type').optional().isIn(PAYMENT_TYPES),

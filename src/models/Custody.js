@@ -64,7 +64,7 @@ const getNextSequence = async (client, companyId) => {
 
 const findAllByCompany = async (client, companyId, filters = {}) => {
   const exec = getExecutor(client);
-  const { status, holder_employee_id, custody_type_id, search } = filters;
+  const { status, holder_employee_id, custody_type_id, project_id, search } = filters;
   const params = [companyId];
   const conds = ['c.company_id = $1'];
 
@@ -80,10 +80,14 @@ const findAllByCompany = async (client, companyId, filters = {}) => {
     params.push(custody_type_id);
     conds.push(`c.custody_type_id = $${params.length}`);
   }
+  if (project_id) {
+    params.push(project_id);
+    conds.push(`c.project_id = $${params.length}`);
+  }
   if (search && String(search).trim()) {
     params.push(`%${String(search).trim()}%`);
     conds.push(
-      `(c.custody_number ILIKE $${params.length} OR COALESCE(c.description, '') ILIKE $${params.length})`
+      `(c.custody_number ILIKE $${params.length} OR COALESCE(c.description, '') ILIKE $${params.length} OR COALESCE(p.name, '') ILIKE $${params.length})`
     );
   }
 
@@ -92,6 +96,8 @@ const findAllByCompany = async (client, companyId, filters = {}) => {
        c.*,
        ct.name AS custody_type_name,
        ct.kind AS custody_kind,
+       p.project_number AS project_number,
+       p.name AS project_name,
        COALESCE((
          SELECT SUM(ct_tx.amount)
          FROM custody_transactions ct_tx
@@ -109,6 +115,7 @@ const findAllByCompany = async (client, companyId, filters = {}) => {
        ) AS remaining_amount
      FROM custodies c
      JOIN custody_types ct ON ct.id = c.custody_type_id
+     LEFT JOIN projects p ON p.id = c.project_id AND p.company_id = c.company_id
      WHERE ${conds.join(' AND ')}
      ORDER BY c.issued_date DESC, c.created_at DESC`,
     params
@@ -123,9 +130,12 @@ const findById = async (client, companyId, custodyId) => {
     `SELECT
        c.*,
        ct.name AS custody_type_name,
-       ct.kind AS custody_kind
+       ct.kind AS custody_kind,
+       p.project_number AS project_number,
+       p.name AS project_name
      FROM custodies c
      JOIN custody_types ct ON ct.id = c.custody_type_id
+     LEFT JOIN projects p ON p.id = c.project_id AND p.company_id = c.company_id
      WHERE c.id = $1 AND c.company_id = $2`,
     [custodyId, companyId]
   );
@@ -157,16 +167,17 @@ const insertCustody = async (client, companyId, data) => {
   const { rows } = await exec.query(
     `INSERT INTO custodies (
        company_id, custody_number, custody_type_id, holder_employee_id,
-       amount, currency_id, description, issued_date, due_date,
+       project_id, amount, currency_id, description, issued_date, due_date,
        account_id, issued_by, notes
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
      RETURNING *`,
     [
       companyId,
       data.custody_number,
       data.custody_type_id,
       data.holder_employee_id,
+      data.project_id || null,
       data.amount,
       data.currency_id || null,
       data.description || null,

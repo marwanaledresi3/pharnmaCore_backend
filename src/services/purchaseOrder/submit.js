@@ -24,6 +24,7 @@ async function submitPurchaseOrderInTx(client, companyId, userId, order) {
       metadata: {
         supplier_id: order.supplier_id,
         cash_register_id: order.cash_register_id,
+        project_id: order.project_id || null,
       },
     },
     client

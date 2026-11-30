@@ -17,6 +17,27 @@ async function setAuditContext(client, companyId, userId) {
   }
 }
 
+async function assertPeriodOpen(client, companyId, entryDate) {
+  if (!entryDate) return;
+
+  const res = await client.query(
+    `SELECT id, name, status
+       FROM accounting_periods
+      WHERE company_id = $1
+        AND $2::date BETWEEN start_date AND end_date
+      LIMIT 1`,
+    [companyId, entryDate]
+  );
+
+  const period = res.rows[0];
+  if (period && ['locked', 'closed'].includes(period.status)) {
+    throw new ApiError(
+      400,
+      `Cannot post depreciation journal entry into ${period.status} accounting period (${period.name})`
+    );
+  }
+}
+
 function calculateMonthlyDepreciationAmount(asset, monthsElapsed = 0) {
   const cost = Number(asset.purchase_cost || 0);
   const salvage = Number(asset.salvage_value || 0);
@@ -54,6 +75,10 @@ const runDepreciationForPeriod = async (companyId, userId, { period_date, auto_p
     await client.query('BEGIN');
     transactionStarted = true;
     await setAuditContext(client, companyId, userId);
+
+    if (auto_post) {
+      await assertPeriodOpen(client, companyId, targetDate);
+    }
 
     const accMap = await requireActiveAccounts(
       client,
@@ -104,6 +129,7 @@ const runDepreciationForPeriod = async (companyId, userId, { period_date, auto_p
 
       const expenseAccountId = asset.depreciation_expense_account_id || accMap['5250'];
       const accumAccountId = asset.accumulated_depreciation_account_id || accMap['1221'];
+      const costCenterId = asset.cost_center_id || null;
 
       const depNumber = await NumberingService.next(client, companyId, 'asset_depreciation', {
         prefix: 'DEP-',
@@ -113,12 +139,14 @@ const runDepreciationForPeriod = async (companyId, userId, { period_date, auto_p
       const lines = [
         {
           account_id: expenseAccountId,
+          cost_center_id: costCenterId,
           debit: depAmount,
           credit: 0,
           description: `مصروف إهلاك ${asset.asset_number} (${asset.name}) - ${periodMonth}`,
         },
         {
           account_id: accumAccountId,
+          cost_center_id: costCenterId,
           debit: 0,
           credit: depAmount,
           description: `مجمع إهلاك ${asset.asset_number} (${asset.name}) - ${periodMonth}`,
@@ -224,6 +252,7 @@ const listDepreciations = async (companyId, { asset_id, date_from, date_to } = {
        ad.*,
        fa.asset_number,
        fa.name AS asset_name,
+       fa.cost_center_id,
        je.entry_number_display AS journal_entry_number
      FROM asset_depreciations ad
      JOIN fixed_assets fa ON fa.id = ad.asset_id

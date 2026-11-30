@@ -3,6 +3,9 @@ const ctrl = require('../controllers/AuthController');
 const { authenticate } = require('../middlewares/authMiddleware');
 const validate = require('../middlewares/validateMiddleware');
 const { body } = require('express-validator');
+
+router.get('/industries', ctrl.listPublicIndustries);
+
 router.post('/external-login',
   [body('email').isEmail().normalizeEmail(), body('password').notEmpty()],
   validate, ctrl.externalLogin);

@@ -43,6 +43,9 @@ const EXPENSE_CATEGORIES = [
  *         name: supplier_id
  *         schema: { type: string, format: uuid }
  *       - in: query
+ *         name: project_id
+ *         schema: { type: string, format: uuid }
+ *       - in: query
  *         name: date_from
  *         schema: { type: string, format: date }
  *       - in: query
@@ -68,6 +71,7 @@ router.get(
     query('status').optional().isIn(STATUSES),
     query('category').optional().isIn(EXPENSE_CATEGORIES),
     query('supplier_id').optional().isUUID(),
+    query('project_id').optional().isUUID(),
     query('date_from').optional().isISO8601(),
     query('date_to').optional().isISO8601(),
     query('search').optional().isString().trim().isLength({ max: 200 }),
@@ -159,6 +163,9 @@ router.get(
  *               supplier_id:
  *                 type: string
  *                 format: uuid
+ *               project_id:
+ *                 type: string
+ *                 format: uuid
  *               expense_category:
  *                 type: string
  *               external_reference:
@@ -192,6 +199,7 @@ router.post(
     }),
     body('due_date').optional().isISO8601(),
     body('supplier_id').optional().isUUID(),
+    body('project_id').optional({ nullable: true }).isUUID(),
     body('expense_category').optional().isIn(EXPENSE_CATEGORIES),
     body('external_reference').optional().isString().trim().isLength({ max: 100 }),
   ],
@@ -301,6 +309,7 @@ router.post(
   validate,
   ctrl.postApproved
 );
+
 // ═══════════════════════════════════════════════════════════════════════════
 // DELETE /expenses/:id
 // ═══════════════════════════════════════════════════════════════════════════

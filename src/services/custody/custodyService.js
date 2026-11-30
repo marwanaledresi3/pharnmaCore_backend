@@ -85,6 +85,7 @@ const createCustody = async (companyId, userId, payload) => {
     custody_number = null,
     custody_type_id,
     holder_employee_id,
+    project_id = null,
     amount = 0,
     currency_id = null,
     description = null,
@@ -115,6 +116,14 @@ const createCustody = async (companyId, userId, payload) => {
     const typeRow = await Custody.findTypeById(client, companyId, custody_type_id);
     if (!typeRow) throw new ApiError(404, 'نوع العهدة غير موجود');
 
+    if (project_id) {
+      const projRes = await client.query(
+        `SELECT id FROM projects WHERE id = $1 AND company_id = $2`,
+        [project_id, companyId]
+      );
+      if (!projRes.rowCount) throw new ApiError(404, 'المشروع غير موجود');
+    }
+
     let finalNumber = custody_number && String(custody_number).trim();
     if (!finalNumber) {
       const [prefix, seq] = await Promise.all([
@@ -128,6 +137,7 @@ const createCustody = async (companyId, userId, payload) => {
       custody_number: finalNumber,
       custody_type_id,
       holder_employee_id,
+      project_id: project_id || null,
       amount: amt,
       currency_id,
       description: description || null,

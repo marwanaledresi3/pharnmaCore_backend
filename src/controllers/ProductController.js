@@ -14,10 +14,12 @@ const {
 // ═══════════════════════════════════════════════════════════════════════════
 
 const list = asyncHandler(async (req, res) => {
-  // نمرّر الفلاتر الجديدة يدوياً لتفادي تمرير قيم غير متوقعة
+  // نمرّر الفلاتر الجديدة والسابقة يدوياً لتفادي تمرير قيم غير متوقعة
   const {
     search,
     is_active,
+    item_type,
+    track_inventory,
     product_type,
     has_global_link,
     page,
@@ -28,6 +30,9 @@ const list = asyncHandler(async (req, res) => {
     search,
     is_active:
       is_active === undefined ? undefined : is_active === 'true',
+    item_type,
+    track_inventory:
+      track_inventory === undefined ? undefined : track_inventory === 'true',
     product_type,
     has_global_link:
       has_global_link === undefined ? undefined : has_global_link === 'true',
@@ -39,14 +44,9 @@ const list = asyncHandler(async (req, res) => {
 });
 
 const getOne = asyncHandler(async (req, res) => {
-  try{
-    const product = await Product.findById(req.user.company_id, req.params.id);
-    if (!product) throw new ApiError(404, 'Product not found');
-    res.json({ success: true, data: product });
-  } catch (error) {
-    console.error('Error fetching product:', error);
-    res.status(500).json({ success: false, message: 'Internal Server Error' });
-  }
+  const product = await Product.findById(req.user.company_id, req.params.id);
+  if (!product) throw new ApiError(404, 'Product not found');
+  res.json({ success: true, data: product });
 });
 
 // ═══════════════════════════════════════════════════════════════════════════

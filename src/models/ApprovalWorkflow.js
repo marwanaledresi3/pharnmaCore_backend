@@ -7,6 +7,9 @@ const VALID_DOCUMENT_TYPES = [
   'expense', 'payment', 'cash_transfer', 'cash_shift_close',
   'stock_adjustment', 'stock_scrap', 'credit_note', 'debit_note',
   'journal_entry', 'payroll_run', 'leave_request', 'employee_advance', 'custom',
+  'bom', 'production_order',
+  'service_contract', 'work_order',
+  'project_budget', 'progress_claim', 'subcontractor_contract', 'subcontractor_bill',
 ];
 
 class ApprovalWorkflow {

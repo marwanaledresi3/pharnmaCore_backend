@@ -10,11 +10,12 @@ class PurchaseOrder {
    * - status: draft | pending_approval | approved | rejected | confirmed | cancelled
    * - supplier_id: uuid
    * - supplier_company_id: uuid (للطلبات الشبكية)
+   * - project_id: uuid
    * - cash_register_id: uuid
    * - date_from, date_to: YYYY-MM-DD
    * - payment_type: cash | credit | partial
    * - payment_method: cash | bank | cheque | card | wallet | other
-   * - search: بحث في order_number, supplier_invoice_number, supplier_name
+   * - search: بحث في order_number, supplier_invoice_number, supplier_name, project_name
    * - is_overdue: true → الطلبات الآجلة المتأخرة
    * - page, limit
    */
@@ -22,6 +23,7 @@ class PurchaseOrder {
     status,
     supplier_id,
     supplier_company_id,
+    project_id,
     cash_register_id,
     date_from,
     date_to,
@@ -46,6 +48,10 @@ class PurchaseOrder {
     if (supplier_company_id) {
       params.push(supplier_company_id);
       conds.push(`po.supplier_company_id = $${params.length}`);
+    }
+    if (project_id) {
+      params.push(project_id);
+      conds.push(`po.project_id = $${params.length}`);
     }
     if (cash_register_id) {
       params.push(cash_register_id);
@@ -75,6 +81,8 @@ class PurchaseOrder {
         OR po.supplier_invoice_number ILIKE $${p}
         OR s.name ILIKE $${p}
         OR sc.name ILIKE $${p}
+        OR p.name ILIKE $${p}
+        OR p.project_number ILIKE $${p}
       )`);
     }
     if (is_overdue === true || is_overdue === 'true') {
@@ -117,6 +125,11 @@ class PurchaseOrder {
          s.name AS supplier_name,
          po.supplier_company_id,
          sc.name AS supplier_company_name,
+
+         -- المشروع
+         po.project_id,
+         p.project_number AS project_number,
+         p.name           AS project_name,
 
          -- الصندوق النقدي
          po.cash_register_id,
@@ -162,6 +175,7 @@ class PurchaseOrder {
        FROM purchase_orders po
        JOIN suppliers s ON s.id = po.supplier_id
        LEFT JOIN companies sc ON sc.id = po.supplier_company_id
+       LEFT JOIN projects p ON p.id = po.project_id AND p.company_id = po.company_id
        LEFT JOIN currencies cu ON cu.id = po.currency_id
        LEFT JOIN cash_registers cr ON cr.id = po.cash_register_id
        LEFT JOIN users u ON u.id = po.created_by
@@ -176,6 +190,7 @@ class PurchaseOrder {
        FROM purchase_orders po
        JOIN suppliers s ON s.id = po.supplier_id
        LEFT JOIN companies sc ON sc.id = po.supplier_company_id
+       LEFT JOIN projects p ON p.id = po.project_id AND p.company_id = po.company_id
        WHERE ${conds.join(' AND ')}`,
       params.slice(0, -2)
     );
@@ -199,6 +214,8 @@ class PurchaseOrder {
       `SELECT po.*,
               s.name AS supplier_name,
               sc.name AS supplier_company_name,
+              p.project_number AS project_number,
+              p.name AS project_name,
               cu.code AS currency_code,
               cu.symbol AS currency_symbol,
               cr.name AS cash_register_name,
@@ -210,6 +227,7 @@ class PurchaseOrder {
        JOIN currencies cu ON cu.id = po.currency_id
        LEFT JOIN companies sc ON sc.id = po.supplier_company_id
        LEFT JOIN companies bc ON bc.id = po.company_id
+       LEFT JOIN projects p ON p.id = po.project_id AND p.company_id = po.company_id
        LEFT JOIN cash_registers cr ON cr.id = po.cash_register_id
        LEFT JOIN users u ON u.id = po.created_by
        WHERE po.id = $1

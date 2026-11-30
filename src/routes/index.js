@@ -9,6 +9,28 @@ const postsRoutes = require('./postsRoutes');
 const unitsRoutes = require('./unitsRoutes');  
 const custodyRoutes = require('./custodyRoutes');
 
+router.use('/preferences', require('./userPreferenceRoutes'));
+router.use('/analytics',   require('./executiveReportRoutes'));
+
+router.use('/contracts',   require('./serviceContractRoutes'));
+router.use('/schedules',   require('./contractBillingRoutes'));
+router.use('/work-orders', require('./workOrderRoutes'));
+router.use('/timesheets', require('./timesheetRoutes'));
+router.use('/claims',          require('./projectClaimRoutes'));
+router.use('/subcontractors',  require('./subcontractorRoutes'));
+router.use('/material-issues', require('./projectMaterialRoutes'));
+router.use('/projects',                 require('./projectRoutes'));
+
+router.use('/work-centers',        require('./workCenterRoutes'));
+router.use('/boms',                require('./bomRoutes'));
+router.use('/production-orders',   require('./productionOrderRoutes'));
+router.use('/production-consumption',   require('./productionConsumptionRoutes'));
+router.use('/production-output',   require('./productionOutputRoutes'));
+router.use('/quality-inspections', require('./qualityInspectionRoutes'));
+router.use('/modules',        require('./moduleRoutes'));
+router.use('/cost-centers',   require('./costCenterRoutes'));
+router.use('/fiscal-periods', require('./fiscalYearRoutes'));
+
 router.use('/approval-workflows', require('./approvalWorkflowRoutes'));
 router.use('/approvals',          require('./approvalRoutes'));
 

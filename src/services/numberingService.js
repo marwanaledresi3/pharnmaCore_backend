@@ -53,6 +53,19 @@ const PREFIX_KEY_MAP = {
   bank_reconciliation:   'numbering_bank_reconciliation_prefix',
   approval_request:      'numbering_approval_request_prefix',
 custom_request:          'numbering_custom_request_prefix',
+bom:               'numbering_bom_prefix',
+  production_order:  'numbering_production_order_prefix',
+  consumption:       'numbering_consumption_prefix',
+  production_output: 'numbering_production_output_prefix',
+  qc:                'numbering_qc_prefix',
+  project:           'numbering_project_prefix',
+  variation_order:   'numbering_variation_order_prefix',
+  progress_claim:    'numbering_progress_claim_prefix',
+  sub_contract:      'numbering_sub_contract_prefix',
+  sub_bill:          'numbering_sub_bill_prefix',
+  project_mat_issue: 'numbering_project_mat_issue_prefix',
+  service_contract: 'numbering_service_contract_prefix',
+  work_order:       'numbering_work_order_prefix',
 };
 
 class NumberingService {

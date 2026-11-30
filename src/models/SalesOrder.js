@@ -18,8 +18,9 @@ class SalesOrder {
   static async list(companyId, {
     status,
     customer_id,
+    project_id,
     warehouse_id,
-    cash_register_id, // ← جديد
+    cash_register_id,
     date_from,
     date_to,
     search,
@@ -38,6 +39,10 @@ class SalesOrder {
     if (customer_id) {
       params.push(customer_id);
       conds.push(`so.customer_id = $${params.length}`);
+    }
+    if (project_id) {
+      params.push(project_id);
+      conds.push(`so.project_id = $${params.length}`);
     }
     if (warehouse_id) {
       params.push(warehouse_id);
@@ -62,6 +67,8 @@ class SalesOrder {
         so.order_number ILIKE $${p}
         OR c.name ILIKE $${p}
         OR c.code ILIKE $${p}
+        OR pr.name ILIKE $${p}
+        OR pr.project_number ILIKE $${p}
       )`);
     }
     if (has_journal_entry === true) {
@@ -96,6 +103,10 @@ class SalesOrder {
          c.name AS customer_name,
          c.code AS customer_code,
 
+         so.project_id,
+         pr.name AS project_name,
+         pr.project_number AS project_number,
+
          so.warehouse_id,
          w.name AS warehouse_name,
 
@@ -118,6 +129,7 @@ class SalesOrder {
        FROM sales_orders so
        JOIN customers c ON c.id = so.customer_id
        JOIN currencies cu ON cu.id = so.currency_id
+       LEFT JOIN projects pr ON pr.id = so.project_id
        LEFT JOIN warehouses w ON w.id = so.warehouse_id
        LEFT JOIN cash_registers cr ON cr.id = so.cash_register_id
        LEFT JOIN users u ON u.id = so.created_by
@@ -131,6 +143,7 @@ class SalesOrder {
       `SELECT COUNT(*)::int AS total
        FROM sales_orders so
        JOIN customers c ON c.id = so.customer_id
+       LEFT JOIN projects pr ON pr.id = so.project_id
        WHERE ${conds.join(' AND ')}`,
       params.slice(0, -2)
     );
@@ -156,6 +169,8 @@ class SalesOrder {
          so.*,
          c.name      AS customer_name,
          c.code      AS customer_code,
+         pr.name     AS project_name,
+         pr.project_number AS project_number,
          cu.code     AS currency_code,
          cu.symbol   AS currency_symbol,
          u.name      AS created_by_name,
@@ -166,6 +181,7 @@ class SalesOrder {
        FROM sales_orders so
        JOIN customers c ON c.id = so.customer_id
        JOIN currencies cu ON cu.id = so.currency_id
+       LEFT JOIN projects pr ON pr.id = so.project_id
        LEFT JOIN warehouses w ON w.id = so.warehouse_id
        LEFT JOIN cash_registers cr ON cr.id = so.cash_register_id
        LEFT JOIN users u ON u.id = so.created_by

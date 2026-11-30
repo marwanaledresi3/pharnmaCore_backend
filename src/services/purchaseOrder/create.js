@@ -41,6 +41,16 @@ const create = async (companyId, userId, payload) => {
     await client.query('BEGIN');
     transactionStarted = true;
 
+    let projectId = null;
+    if (payload.project_id) {
+      const projectResult = await client.query(
+        `SELECT id FROM projects WHERE id = $1 AND company_id = $2`,
+        [payload.project_id, companyId]
+      );
+      if (!projectResult.rowCount) throw new ApiError(400, 'Project not found');
+      projectId = projectResult.rows[0].id;
+    }
+
     const orderNumber = await NumberingService.next(client, companyId, 'purchase_order', { prefix: 'PO', pad: 5 });
 
     const supplierResult = await client.query(
@@ -94,16 +104,16 @@ const create = async (companyId, userId, payload) => {
 
     const orderResult = await client.query(
       `INSERT INTO purchase_orders (
-         company_id, supplier_id, supplier_company_id, cash_register_id, order_number, order_date,
+         company_id, supplier_id, supplier_company_id, project_id, cash_register_id, order_number, order_date,
          currency_id, exchange_rate, subtotal, discount_rate, discount_amount, tax_total, total,
          status, created_by, payment_type, payment_method, payment_terms_days, due_date,
          paid_amount, paid_at, supplier_invoice_number, supplier_invoice_date)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
-       RETURNING id, company_id, supplier_id, supplier_company_id, cash_register_id, order_number, order_date,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+       RETURNING id, company_id, supplier_id, supplier_company_id, project_id, cash_register_id, order_number, order_date,
                  currency_id, exchange_rate, subtotal, discount_rate, discount_amount, tax_total, total,
                  status, payment_type, payment_method, payment_terms_days, due_date,
                  paid_amount, paid_at, supplier_invoice_number, supplier_invoice_date`,
-      [companyId, payload.supplier_id, supplierCompanyId, resolvedCashRegisterId, orderNumber, orderDate,
+      [companyId, payload.supplier_id, supplierCompanyId, projectId, resolvedCashRegisterId, orderNumber, orderDate,
        payload.currency_id, exchangeRate, totals.subtotal, invoiceDiscountRate, totals.discount_amount,
        totals.tax_total, totals.total, initialStatus, userId,
        paymentComputed.payment_type, paymentComputed.payment_method, paymentComputed.payment_terms_days,

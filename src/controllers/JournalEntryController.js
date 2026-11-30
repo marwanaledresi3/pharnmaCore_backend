@@ -1,3 +1,4 @@
+// controllers/JournalEntryController.js
 const asyncHandler = require('../utils/asyncHandler');
 const ApiError = require('../errors/ApiError');
 const JournalEntry = require('../models/JournalEntry');
@@ -31,16 +32,16 @@ const create = asyncHandler(async (req, res) => {
 /**
  * POST /journal-entries/:id/submit
  */
-
 const submit = asyncHandler(async (req, res) => {
   const result = await service.submit(req.user.company_id, req.user.id, req.params.id);
   res.json({ success: true, data: result });
 });
+
 /**
  * PATCH /journal-entries/:id
  */
 const update = asyncHandler(async (req, res) => {
-  const entry = await service.update(req.user.company_id, req.params.id, req.body);
+  const entry = await service.update(req.user.company_id, req.params.id, req.body, req.user.id);
   res.json({ success: true, data: entry });
 });
 
@@ -56,21 +57,19 @@ const post = asyncHandler(async (req, res) => {
  * POST /journal-entries/:id/unpost
  */
 const unpost = asyncHandler(async (req, res) => {
-  const result = await service.unpost(req.user.company_id, req.params.id);
+  const result = await service.unpost(req.user.company_id, req.params.id, req.user.id);
   res.json({ success: true, data: result });
 });
 
 /**
  * DELETE /journal-entries/:id
- */
-/**
- * ✅ DELETE /journal-entries/:id
  * يستخدم service.remove (مع transactionStarted + قفل)
  */
 const remove = asyncHandler(async (req, res) => {
   const result = await service.remove(
     req.user.company_id,
-    req.params.id
+    req.params.id,
+    req.user.id
   );
   res.json({ success: true, data: result });
 });
@@ -83,4 +82,4 @@ const trialBalance = asyncHandler(async (req, res) => {
   res.json({ success: true, data });
 });
 
-module.exports = { list, getOne, create, update, post, unpost, remove, trialBalance,submit };
+module.exports = { list, getOne, create, update, post, unpost, remove, trialBalance, submit };

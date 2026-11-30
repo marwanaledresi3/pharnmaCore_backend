@@ -31,10 +31,10 @@ const list = async (companyId, filters = {}) => {
       `SELECT cr.*, u.name AS requested_by_name, c.code AS currency_code,
               b.name AS branch_name, d.name AS department_name
        FROM custom_approval_requests cr
-       JOIN users u ON u.id = cr.requested_by
+       JOIN users u ON u.id = cr.requested_by AND u.company_id = cr.company_id
        LEFT JOIN currencies c ON c.id = cr.currency_id
-       LEFT JOIN branches b ON b.id = cr.branch_id
-       LEFT JOIN departments d ON d.id = cr.department_id
+       LEFT JOIN branches b ON b.id = cr.branch_id AND b.company_id = cr.company_id
+       LEFT JOIN departments d ON d.id = cr.department_id AND d.company_id = cr.company_id
        WHERE ${where}
        ORDER BY cr.created_at DESC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -50,7 +50,13 @@ const list = async (companyId, filters = {}) => {
 };
 
 const create = async (companyId, userId, payload) => {
-  return withTenantTx(companyId, userId, async (client) => {
+  if (!payload.title || !String(payload.title).trim()) {
+    throw new ApiError(400, 'عنوان الطلب الإداري مطلوب');
+  }
+
+  const outcomeRef = { value: null };
+
+  const createdRow = await withTenantTx(companyId, userId, async (client) => {
     const reqNum = await NumberingService.next(client, companyId, 'custom_request', {
       prefix: 'REQ-',
       pad: 5,
@@ -98,21 +104,33 @@ const create = async (companyId, userId, payload) => {
         },
         client
       );
+      outcomeRef.value = outcome;
       if (outcome.auto_approved) {
         await client.query(
-          `UPDATE custom_approval_requests SET status = 'approved' WHERE id = $1`,
-          [row.id]
+          `UPDATE custom_approval_requests SET status = 'approved' WHERE id = $1 AND company_id = $2`,
+          [row.id, companyId]
         );
       }
     }
 
-    const finalRes = await client.query(`SELECT * FROM custom_approval_requests WHERE id = $1`, [row.id]);
+    const finalRes = await client.query(
+      `SELECT * FROM custom_approval_requests WHERE id = $1 AND company_id = $2`,
+      [row.id, companyId]
+    );
     return finalRes.rows[0];
   });
+
+  if (outcomeRef.value) {
+    await approvalEngine.dispatchPendingNotifications(companyId, outcomeRef.value);
+  }
+
+  return createdRow;
 };
 
 const submit = async (companyId, userId, id) => {
-  return withTenantTx(companyId, userId, async (client) => {
+  const outcomeRef = { value: null };
+
+  const updatedRow = await withTenantTx(companyId, userId, async (client) => {
     const r = await client.query(
       `SELECT * FROM custom_approval_requests WHERE id = $1 AND company_id = $2 FOR UPDATE`,
       [id, companyId]
@@ -140,12 +158,25 @@ const submit = async (companyId, userId, id) => {
       },
       client
     );
+    outcomeRef.value = outcome;
     if (outcome.auto_approved) {
-      await client.query(`UPDATE custom_approval_requests SET status = 'approved' WHERE id = $1`, [row.id]);
+      await client.query(
+        `UPDATE custom_approval_requests SET status = 'approved' WHERE id = $1 AND company_id = $2`,
+        [row.id, companyId]
+      );
     }
-    const upd = await client.query(`SELECT * FROM custom_approval_requests WHERE id = $1`, [row.id]);
+    const upd = await client.query(
+      `SELECT * FROM custom_approval_requests WHERE id = $1 AND company_id = $2`,
+      [row.id, companyId]
+    );
     return upd.rows[0];
   });
+
+  if (outcomeRef.value) {
+    await approvalEngine.dispatchPendingNotifications(companyId, outcomeRef.value);
+  }
+
+  return updatedRow;
 };
 
 module.exports = { list, create, submit };

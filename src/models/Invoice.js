@@ -12,7 +12,17 @@ function paginate(page, limit, def = 20, max = 100) {
 }
 
 const VALID_INVOICE_TYPES = ['sales', 'purchase'];
-const VALID_REFERENCE_TYPES = ['sales_order', 'purchase_order', 'delivery_note', 'manual', 'other'];
+const VALID_REFERENCE_TYPES = [
+  'sales_order',
+  'purchase_order',
+  'delivery_note',
+  'manual',
+  'other',
+  'service_contract',
+  'work_order',
+  'progress_claim',
+  'subcontractor_bill',
+];
 const VALID_STATUSES = ['unpaid', 'partial', 'paid', 'cancelled'];
 
 class Invoice {
@@ -24,6 +34,7 @@ class Invoice {
     invoice_type,
     customer_id,
     supplier_id,
+    project_id,
     reference_type,
     date_from,
     date_to,
@@ -57,7 +68,14 @@ class Invoice {
       params.push(supplier_id);
       conds.push(`i.supplier_id = $${params.length}`);
     }
+    if (project_id) {
+      params.push(project_id);
+      conds.push(`i.project_id = $${params.length}`);
+    }
     if (reference_type) {
+      if (!VALID_REFERENCE_TYPES.includes(reference_type)) {
+        throw new ApiError(400, `Invalid reference_type: ${reference_type}`);
+      }
       params.push(reference_type);
       conds.push(`i.reference_type = $${params.length}`);
     }
@@ -76,6 +94,8 @@ class Invoice {
         i.invoice_number ILIKE $${p}
         OR c.name ILIKE $${p}
         OR s.name ILIKE $${p}
+        OR pr.name ILIKE $${p}
+        OR pr.project_number ILIKE $${p}
       )`);
     }
 
@@ -96,6 +116,9 @@ class Invoice {
          i.reference_id,
          i.customer_id,
          i.supplier_id,
+         i.project_id,
+         pr.project_number AS project_number,
+         pr.name AS project_name,
          COALESCE(c.name, s.name) AS party_name,
          COALESCE(c.code, s.code) AS party_code,
          i.journal_entry_id,
@@ -112,8 +135,9 @@ class Invoice {
            ELSE FALSE
          END AS is_overdue
        FROM invoices i
-       LEFT JOIN customers c ON c.id = i.customer_id
-       LEFT JOIN suppliers s ON s.id = i.supplier_id
+       LEFT JOIN customers c ON c.id = i.customer_id AND c.company_id = i.company_id
+       LEFT JOIN suppliers s ON s.id = i.supplier_id AND s.company_id = i.company_id
+       LEFT JOIN projects pr ON pr.id = i.project_id AND pr.company_id = i.company_id
        JOIN currencies cu ON cu.id = i.currency_id
        WHERE ${conds.join(' AND ')}
        ORDER BY i.invoice_date DESC, i.created_at DESC
@@ -124,8 +148,9 @@ class Invoice {
     const countRes = await pool.query(
       `SELECT COUNT(*)::int AS total
        FROM invoices i
-       LEFT JOIN customers c ON c.id = i.customer_id
-       LEFT JOIN suppliers s ON s.id = i.supplier_id
+       LEFT JOIN customers c ON c.id = i.customer_id AND c.company_id = i.company_id
+       LEFT JOIN suppliers s ON s.id = i.supplier_id AND s.company_id = i.company_id
+       LEFT JOIN projects pr ON pr.id = i.project_id AND pr.company_id = i.company_id
        WHERE ${conds.join(' AND ')}`,
       params.slice(0, -2)
     );
@@ -150,6 +175,8 @@ class Invoice {
     const head = await executor.query(
       `SELECT
          i.*,
+         pr.project_number AS project_number,
+         pr.name AS project_name,
          COALESCE(c.name, s.name) AS party_name,
          COALESCE(c.code, s.code) AS party_code,
          COALESCE(c.phone, s.phone) AS party_phone,
@@ -159,8 +186,9 @@ class Invoice {
          cu.code AS currency_code,
          cu.symbol AS currency_symbol
        FROM invoices i
-       LEFT JOIN customers c ON c.id = i.customer_id
-       LEFT JOIN suppliers s ON s.id = i.supplier_id
+       LEFT JOIN customers c ON c.id = i.customer_id AND c.company_id = i.company_id
+       LEFT JOIN suppliers s ON s.id = i.supplier_id AND s.company_id = i.company_id
+       LEFT JOIN projects pr ON pr.id = i.project_id AND pr.company_id = i.company_id
        JOIN currencies cu ON cu.id = i.currency_id
        WHERE i.id = $1 AND i.company_id = $2`,
       [id, companyId]
@@ -170,7 +198,6 @@ class Invoice {
 
     inv.items = await this.getItemsForInvoice(companyId, inv, executor);
 
-    // ✅ حساب subtotal من line_total - tax_amount (أدق من quantity × unit_price)
     inv.subtotal = round2(
       inv.items.reduce(
         (s, it) => s + (Number(it.line_total) - Number(it.tax_amount || 0)),
@@ -197,7 +224,7 @@ class Invoice {
     const ex = executor || pool;
 
     if (!invoice.reference_id) {
-      return this.getDirectInvoiceItems(invoice.id, invoice.invoice_type, ex);
+      return this.getDirectInvoiceItems(invoice.id, invoice.invoice_type, ex, companyId);
     }
 
     if (invoice.reference_type === 'sales_order') {
@@ -221,22 +248,25 @@ class Invoice {
            soi.batch_id,
            soi.unit_id,
            soi.conversion_factor,
+           soi.cost_center_id,
            (soi.quantity * COALESCE(soi.conversion_factor, 1))::numeric AS base_quantity,
            COALESCE((
              SELECT SUM(ri.quantity + COALESCE(ri.bonus_quantity, 0))
              FROM return_items ri
              JOIN returns r ON r.id = ri.return_id
              WHERE r.invoice_id = $2
+               AND r.company_id = $3
                AND ri.product_id = soi.product_id
                AND r.return_type = 'sales'
                AND r.status = 'confirmed'
            ), 0)::numeric AS returned_qty
          FROM sales_order_items soi
-         JOIN products p ON p.id = soi.product_id
+         JOIN sales_orders so ON so.id = soi.order_id AND so.company_id = $3
+         JOIN products p ON p.id = soi.product_id AND p.company_id = $3
          LEFT JOIN units u ON u.id = soi.unit_id
          WHERE soi.order_id = $1
          ORDER BY soi.id`,
-        [invoice.reference_id, invoice.id]
+        [invoice.reference_id, invoice.id, companyId]
       );
       return r.rows;
     }
@@ -263,22 +293,25 @@ class Invoice {
            poi.expiry_date,
            poi.unit_id,
            poi.conversion_factor,
+           poi.cost_center_id,
            (poi.quantity * COALESCE(poi.conversion_factor, 1))::numeric AS base_quantity,
            COALESCE((
              SELECT SUM(ri.quantity + COALESCE(ri.bonus_quantity, 0))
              FROM return_items ri
              JOIN returns r ON r.id = ri.return_id
              WHERE r.invoice_id = $2
+               AND r.company_id = $3
                AND ri.product_id = poi.product_id
                AND r.return_type = 'purchase'
                AND r.status = 'confirmed'
            ), 0)::numeric AS returned_qty
          FROM purchase_order_items poi
-         JOIN products p ON p.id = poi.product_id
+         JOIN purchase_orders po ON po.id = poi.order_id AND po.company_id = $3
+         JOIN products p ON p.id = poi.product_id AND p.company_id = $3
          LEFT JOIN units u ON u.id = poi.unit_id
          WHERE poi.order_id = $1
          ORDER BY poi.id`,
-        [invoice.reference_id, invoice.id]
+        [invoice.reference_id, invoice.id, companyId]
       );
       return r.rows;
     }
@@ -305,35 +338,43 @@ class Invoice {
              FROM return_items ri
              JOIN returns r ON r.id = ri.return_id
              WHERE r.invoice_id = $2
+               AND r.company_id = $3
                AND ri.product_id = dni.product_id
                AND r.return_type = 'sales'
                AND r.status = 'confirmed'
            ), 0)::numeric AS returned_qty
          FROM delivery_note_items dni
-         JOIN products p ON p.id = dni.product_id
+         JOIN delivery_notes dn ON dn.id = dni.delivery_note_id AND dn.company_id = $3
+         JOIN products p ON p.id = dni.product_id AND p.company_id = $3
          WHERE dni.delivery_note_id = $1
          ORDER BY dni.sort_order ASC, dni.created_at ASC`,
-        [invoice.reference_id, invoice.id]
+        [invoice.reference_id, invoice.id, companyId]
       );
       return r.rows;
     }
 
-    return this.getDirectInvoiceItems(invoice.id, invoice.invoice_type, ex);
+    return this.getDirectInvoiceItems(invoice.id, invoice.invoice_type, ex, companyId);
   }
 
   // ═══════════════════════════════════════════════════════════════
   // GET DIRECT INVOICE ITEMS
+  // ✅ يدعم بنود الخدمات/العقود حيث product_id قد يكون NULL
   // ✅ يحسب returned_qty من return_items
   // ═══════════════════════════════════════════════════════════════
-  static async getDirectInvoiceItems(invoiceId, invoiceType = null, executor = null) {
+  static async getDirectInvoiceItems(invoiceId, invoiceType = null, executor = null, companyId = null) {
     const ex = executor || pool;
     const returnType = invoiceType === 'sales' ? 'sales' : 'purchase';
+
+    const params = [invoiceId, returnType];
+    const companyFilter = companyId ? ' AND i.company_id = $3' : '';
+    if (companyId) params.push(companyId);
 
     const r = await ex.query(
       `SELECT
          ii.id,
          ii.product_id,
-         p.name AS product_name,
+         COALESCE(p.name, ii.description) AS product_name,
+         ii.description,
          p.sku,
          COALESCE(u.name, p.unit) AS unit,
          ii.quantity,
@@ -348,22 +389,24 @@ class Invoice {
          ii.batch_id,
          ii.unit_id,
          ii.conversion_factor,
+         ii.cost_center_id,
          (ii.quantity * COALESCE(ii.conversion_factor, 1))::numeric AS base_quantity,
          COALESCE((
            SELECT SUM(ri.quantity + COALESCE(ri.bonus_quantity, 0))
            FROM return_items ri
            JOIN returns r ON r.id = ri.return_id
            WHERE r.invoice_id = $1
-             AND ri.product_id = ii.product_id
+             AND ri.product_id IS NOT DISTINCT FROM ii.product_id
              AND r.return_type = $2
              AND r.status = 'confirmed'
          ), 0)::numeric AS returned_qty
        FROM invoice_items ii
-       JOIN products p ON p.id = ii.product_id
+       JOIN invoices i ON i.id = ii.invoice_id
+       LEFT JOIN products p ON p.id = ii.product_id
        LEFT JOIN units u ON u.id = ii.unit_id
-       WHERE ii.invoice_id = $1
+       WHERE ii.invoice_id = $1${companyFilter}
        ORDER BY ii.sort_order ASC, ii.id ASC`,
-      [invoiceId, returnType]
+      params
     );
     return r.rows;
   }
@@ -396,9 +439,9 @@ class Invoice {
          p.description,
          p.created_at
        FROM payments p
-       WHERE p.invoice_id = $1
+       WHERE p.invoice_id = $1 AND p.company_id = $2
        ORDER BY p.payment_date ASC, p.created_at ASC`,
-      [invoiceId]
+      [invoiceId, companyId]
     );
     return r.rows;
   }
@@ -460,23 +503,19 @@ class Invoice {
   // ✅ يتحقق من invoice_type, reference_type, currency, total
   // ═══════════════════════════════════════════════════════════════
   static async create(client, companyId, data) {
-    // 1) تحقق من invoice_type
     if (!VALID_INVOICE_TYPES.includes(data.invoice_type)) {
       throw new ApiError(400, `Invalid invoice_type: '${data.invoice_type}'. Allowed: ${VALID_INVOICE_TYPES.join(', ')}`);
     }
 
-    // 2) تحقق من reference_type
     if (data.reference_type && !VALID_REFERENCE_TYPES.includes(data.reference_type)) {
       throw new ApiError(400, `Invalid reference_type: '${data.reference_type}'. Allowed: ${VALID_REFERENCE_TYPES.join(', ')}`);
     }
 
-    // 3) تحقق من total
     const totalNum = Number(data.total);
     if (!Number.isFinite(totalNum) || totalNum < 0) {
       throw new ApiError(400, `Invalid total: ${data.total}`);
     }
 
-    // 4) تحقق من currency
     const currencyCheck = await client.query(
       `SELECT id FROM currencies WHERE id = $1`,
       [data.currency_id]
@@ -485,21 +524,20 @@ class Invoice {
       throw new ApiError(400, `Currency ${data.currency_id} not found`);
     }
 
-    // 5) رقم الفاتورة
     const number = await this.nextNumber(client, companyId);
 
-    // 6) إدراج
     const r = await client.query(
       `INSERT INTO invoices
          (company_id, invoice_number, invoice_type, reference_type, reference_id,
-          customer_id, supplier_id, invoice_date, due_date, currency_id,
+          customer_id, supplier_id, project_id, invoice_date, due_date, currency_id,
           total, paid_amount, status, journal_entry_id, exchange_rate)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 0, 'unpaid', $12, $13)
-       RETURNING id, invoice_number, total, status, journal_entry_id, exchange_rate`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, 'unpaid', $13, $14)
+       RETURNING id, invoice_number, project_id, total, status, journal_entry_id, exchange_rate`,
       [
         companyId, number, data.invoice_type,
         data.reference_type || null, data.reference_id || null,
         data.customer_id || null, data.supplier_id || null,
+        data.project_id || null,
         data.invoice_date, data.due_date || null,
         data.currency_id, round2(totalNum),
         data.journal_entry_id || null,
@@ -514,26 +552,37 @@ class Invoice {
   // ✅ يقفل الصف + هامش 0.01
   // ⚠️ يفترض أن payments.amount بنفس عملة invoices.total
   // ═══════════════════════════════════════════════════════════════
-  static async updatePaidAmount(client, invoiceId) {
-    // 1) قفل الصف
+  static async updatePaidAmount(client, invoiceId, companyId = null) {
+    const lockParams = companyId ? [invoiceId, companyId] : [invoiceId];
+    const lockWhere = companyId ? 'WHERE id = $1 AND company_id = $2' : 'WHERE id = $1';
+
     const lock = await client.query(
-      `SELECT id FROM invoices WHERE id = $1 FOR UPDATE`,
-      [invoiceId]
+      `SELECT id, company_id FROM invoices ${lockWhere} FOR UPDATE`,
+      lockParams
     );
     if (!lock.rowCount) return null;
+    const effectiveCompanyId = companyId || lock.rows[0].company_id;
 
-    // 2) حساب المجموع + الحالة
     const r = await client.query(
       `UPDATE invoices SET
-         paid_amount = COALESCE((SELECT SUM(amount) FROM payments WHERE invoice_id = $1 AND status = 'confirmed'), 0),
+         paid_amount = COALESCE((
+           SELECT SUM(amount) FROM payments
+           WHERE invoice_id = $1 AND company_id = $2 AND status = 'confirmed'
+         ), 0),
          status = CASE
-           WHEN COALESCE((SELECT SUM(amount) FROM payments WHERE invoice_id = $1 AND status = 'confirmed'), 0) >= total - 0.01 THEN 'paid'
-           WHEN COALESCE((SELECT SUM(amount) FROM payments WHERE invoice_id = $1 AND status = 'confirmed'), 0) > 0 THEN 'partial'
+           WHEN COALESCE((
+             SELECT SUM(amount) FROM payments
+             WHERE invoice_id = $1 AND company_id = $2 AND status = 'confirmed'
+           ), 0) >= total - 0.01 THEN 'paid'
+           WHEN COALESCE((
+             SELECT SUM(amount) FROM payments
+             WHERE invoice_id = $1 AND company_id = $2 AND status = 'confirmed'
+           ), 0) > 0 THEN 'partial'
            ELSE 'unpaid'
          END
-       WHERE id = $1
+       WHERE id = $1 AND company_id = $2
        RETURNING id, paid_amount, status`,
-      [invoiceId]
+      [invoiceId, effectiveCompanyId]
     );
     return r.rows[0];
   }
@@ -544,7 +593,6 @@ class Invoice {
   // ✅ يقفل الصف
   // ═══════════════════════════════════════════════════════════════
   static async cancel(client, companyId, id) {
-    // 1) قفل الصف
     const lock = await client.query(
       `SELECT id, status, journal_entry_id FROM invoices
        WHERE id = $1 AND company_id = $2
@@ -558,7 +606,6 @@ class Invoice {
       throw new ApiError(400, `Cannot cancel invoice in status: ${inv.status}. Only 'unpaid' can be cancelled.`);
     }
 
-    // 2) تحديث الحالة
     const r = await client.query(
       `UPDATE invoices SET status = 'cancelled'
        WHERE id = $1 AND company_id = $2 AND status = 'unpaid'

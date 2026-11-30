@@ -12,6 +12,7 @@ const list = asyncHandler(async (req, res) => {
     status,
     category,
     supplier_id,
+    project_id,
     cash_register_id,
     date_from,
     date_to,
@@ -24,6 +25,7 @@ const list = asyncHandler(async (req, res) => {
     status,
     category,
     supplier_id,
+    project_id,
     cash_register_id,
     date_from,
     date_to,
@@ -102,6 +104,7 @@ const postApproved = asyncHandler(async (req, res) => {
   const result = await service.postApproved(req.user.company_id, req.user.id, req.params.id, req.body);
   res.json({ success: true, data: result });
 });
+
 module.exports = {
   list,
   getOne,

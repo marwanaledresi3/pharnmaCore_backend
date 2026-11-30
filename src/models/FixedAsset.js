@@ -15,7 +15,7 @@ function paginate(page, limit, def = 20, max = 100) {
 class FixedAsset {
   static async list(companyId, filters = {}) {
     const {
-      category_id, branch_id, department_id, status, search,
+      category_id, branch_id, department_id, cost_center_id, status, search,
       page = 1, limit = 20,
     } = filters;
 
@@ -26,6 +26,7 @@ class FixedAsset {
     if (category_id) { params.push(category_id); conds.push(`fa.category_id = $${params.length}`); }
     if (branch_id) { params.push(branch_id); conds.push(`fa.branch_id = $${params.length}`); }
     if (department_id) { params.push(department_id); conds.push(`fa.department_id = $${params.length}`); }
+    if (cost_center_id) { params.push(cost_center_id); conds.push(`fa.cost_center_id = $${params.length}`); }
     if (status) {
       if (!VALID_STATUSES.includes(status)) throw new ApiError(400, `حالة أصل غير صالحة: ${status}`);
       params.push(status); conds.push(`fa.status = $${params.length}`);
@@ -44,14 +45,17 @@ class FixedAsset {
     const { rows } = await pool.query(
       `SELECT
          fa.*,
+         ROUND((fa.purchase_cost - fa.accumulated_depreciation)::numeric, 2) AS book_value,
          ac.name AS category_name, ac.code AS category_code,
          b.name AS branch_name,
          d.name AS department_name,
+         cc.name AS cost_center_name, cc.code AS cost_center_code,
          e.full_name AS custodian_name
        FROM fixed_assets fa
        LEFT JOIN asset_categories ac ON ac.id = fa.category_id
        LEFT JOIN branches b ON b.id = fa.branch_id
        LEFT JOIN departments d ON d.id = fa.department_id
+       LEFT JOIN cost_centers cc ON cc.id = fa.cost_center_id
        LEFT JOIN employees e ON e.id = fa.custodian_employee_id
        WHERE ${where}
        ORDER BY fa.created_at DESC, fa.asset_number DESC
@@ -76,15 +80,18 @@ class FixedAsset {
     const { rows } = await executor.query(
       `SELECT
          fa.*,
+         ROUND((fa.purchase_cost - fa.accumulated_depreciation)::numeric, 2) AS book_value,
          ac.name AS category_name, ac.code AS category_code,
          b.name AS branch_name,
          d.name AS department_name,
+         cc.name AS cost_center_name, cc.code AS cost_center_code,
          e.full_name AS custodian_name,
          s.name AS supplier_name
        FROM fixed_assets fa
        LEFT JOIN asset_categories ac ON ac.id = fa.category_id
        LEFT JOIN branches b ON b.id = fa.branch_id
        LEFT JOIN departments d ON d.id = fa.department_id
+       LEFT JOIN cost_centers cc ON cc.id = fa.cost_center_id
        LEFT JOIN employees e ON e.id = fa.custodian_employee_id
        LEFT JOIN suppliers s ON s.id = fa.supplier_id
        WHERE fa.id = $1 AND fa.company_id = $2`,
@@ -96,7 +103,7 @@ class FixedAsset {
   static async create(client, companyId, data) {
     const {
       asset_number, name, name_en, description,
-      category_id, branch_id = null, department_id = null,
+      category_id, branch_id = null, department_id = null, cost_center_id = null,
       custodian_employee_id = null, supplier_id = null,
       serial_number = null, barcode = null,
       purchase_date, depreciation_start_date = null,
@@ -126,7 +133,7 @@ class FixedAsset {
     const { rows } = await client.query(
       `INSERT INTO fixed_assets (
          company_id, asset_number, name, name_en, description,
-         category_id, branch_id, department_id, custodian_employee_id,
+         category_id, branch_id, department_id, cost_center_id, custodian_employee_id,
          supplier_id, serial_number, barcode,
          purchase_date, depreciation_start_date,
          purchase_cost, salvage_value, accumulated_depreciation,
@@ -135,18 +142,18 @@ class FixedAsset {
        )
        VALUES (
          $1, $2, $3, $4, $5,
-         $6, $7, $8, $9,
-         $10, $11, $12,
-         $13, $14,
-         $15, $16, 0,
-         $17, $18,
-         'active', $19, $20, $21
+         $6, $7, $8, $9, $10,
+         $11, $12, $13,
+         $14, $15,
+         $16, $17, 0,
+         $18, $19,
+         'active', $20, $21, $22
        )
        RETURNING *`,
       [
         companyId, asset_number, String(name).trim(),
         name_en ? String(name_en).trim() : null, description || null,
-        category_id, branch_id, department_id, custodian_employee_id,
+        category_id, branch_id, department_id, cost_center_id, custodian_employee_id,
         supplier_id, serial_number ? String(serial_number).trim() : null,
         barcode ? String(barcode).trim() : null,
         pDate, depStart,
@@ -179,10 +186,10 @@ class FixedAsset {
     const { rows } = await client.query(
       `UPDATE fixed_assets
        SET name = $1, name_en = $2, description = $3,
-           branch_id = $4, department_id = $5, custodian_employee_id = $6,
-           serial_number = $7, barcode = $8, status = $9, notes = $10,
+           branch_id = $4, department_id = $5, cost_center_id = $6, custodian_employee_id = $7,
+           serial_number = $8, barcode = $9, status = $10, notes = $11,
            updated_at = NOW()
-       WHERE id = $11 AND company_id = $12
+       WHERE id = $12 AND company_id = $13
        RETURNING *`,
       [
         data.name !== undefined ? String(data.name).trim() : ex.name,
@@ -190,6 +197,7 @@ class FixedAsset {
         data.description !== undefined ? data.description : ex.description,
         data.branch_id !== undefined ? data.branch_id : ex.branch_id,
         data.department_id !== undefined ? data.department_id : ex.department_id,
+        data.cost_center_id !== undefined ? data.cost_center_id : ex.cost_center_id,
         data.custodian_employee_id !== undefined ? data.custodian_employee_id : ex.custodian_employee_id,
         data.serial_number !== undefined ? data.serial_number : ex.serial_number,
         data.barcode !== undefined ? data.barcode : ex.barcode,

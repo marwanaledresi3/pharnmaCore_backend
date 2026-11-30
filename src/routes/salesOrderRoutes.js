@@ -16,6 +16,7 @@ const STATUSES = ['draft', 'pending_approval', 'approved', 'rejected', 'returned
 const listRules = [
   query('status').optional().isIn(STATUSES),
   query('customer_id').optional().isUUID(),
+  query('project_id').optional().isUUID(),
   query('warehouse_id').optional().isUUID(),
   query('cash_register_id').optional().isUUID(),
   query('date_from').optional().isISO8601(),
@@ -29,6 +30,7 @@ const listRules = [
 const createRules = [
   body('customer_id').isUUID(),
   body('currency_id').isUUID(),
+  body('project_id').optional({ nullable: true }).isUUID(),
   body('warehouse_id').optional({ nullable: true }).isUUID(),
   body('cash_register_id').optional({ nullable: true }).isUUID(),
   body('order_date').optional().isISO8601(),
@@ -92,6 +94,9 @@ const createRules = [
  *         schema: { type: string, enum: [draft, confirmed, invoiced, cancelled] }
  *       - in: query
  *         name: customer_id
+ *         schema: { type: string, format: uuid }
+ *       - in: query
+ *         name: project_id
  *         schema: { type: string, format: uuid }
  *       - in: query
  *         name: warehouse_id
@@ -184,6 +189,10 @@ router.get(
  *               currency_id:
  *                 type: string
  *                 format: uuid
+ *               project_id:
+ *                 type: string
+ *                 format: uuid
+ *                 nullable: true
  *               warehouse_id:
  *                 type: string
  *                 format: uuid

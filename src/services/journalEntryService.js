@@ -6,13 +6,27 @@ const ApiError = require('../errors/ApiError');
 const {
   round2,
   assertBalanced,
+  assertOpenAccountingPeriod,
   verifyJournalEntry,
 } = require('./journalHelper');
 const approvalEngine = require('./approvals/approvalEngineService');
 const { setTenantContext } = require('./treasury/treasuryHelper');
+
 // ═══════════════════════════════════════════════════════════════
-// التحقق من السطور
+// التحقق من السطور ومراكز التكلفة والفترات المالية والمشاريع
 // ═══════════════════════════════════════════════════════════════
+
+const assertValidProject = async (client, companyId, projectId) => {
+  if (!projectId) return null;
+  const projRes = await client.query(
+    `SELECT id FROM projects WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
+    [projectId, companyId]
+  );
+  if (!projRes.rowCount) {
+    throw new ApiError(400, 'Project not found or inactive in this company');
+  }
+  return projectId;
+};
 
 /**
  * تحقق شامل من السطور:
@@ -22,8 +36,7 @@ const { setTenantContext } = require('./treasury/treasuryHelper');
  *  4. لا سطر صفر
  *  5. التوازن (assertBalanced)
  *  6. كل حساب موجود + نشط + postable (بدون أطفال)
- *
- * ملاحظة: نسمح بتكرار account_id (يُدمج تلقائياً في JournalEntry.create).
+ *  7. أي cost_center_id في السطور يتبع نفس الشركة + نشط + postable + بدون أبناء نشطين
  */
 const validateLines = async (client, companyId, lines) => {
   if (!Array.isArray(lines) || lines.length < 2) {
@@ -31,11 +44,17 @@ const validateLines = async (client, companyId, lines) => {
   }
 
   const accountIds = new Set();
+  const costCenterIds = new Set();
+
   for (const line of lines) {
     if (!line.account_id) {
       throw new ApiError(400, 'account_id is required on every line');
     }
     accountIds.add(line.account_id);
+
+    if (line.cost_center_id) {
+      costCenterIds.add(line.cost_center_id);
+    }
 
     const debit = Number(line.debit || 0);
     const credit = Number(line.credit || 0);
@@ -60,7 +79,7 @@ const validateLines = async (client, companyId, lines) => {
     `SELECT
        a.id, a.code, a.is_active, a.account_type,
        EXISTS (
-         SELECT 1 FROM chart_of_accounts c WHERE c.parent_id = a.id
+         SELECT 1 FROM chart_of_accounts c WHERE c.parent_id = a.id AND c.company_id = a.company_id
        ) AS has_children
      FROM chart_of_accounts a
      WHERE a.company_id = $1 AND a.id = ANY($2::uuid[])`,
@@ -85,7 +104,49 @@ const validateLines = async (client, companyId, lines) => {
     }
   }
 
+  if (costCenterIds.size > 0) {
+    const ccRes = await client.query(
+      `SELECT
+         cc.id,
+         cc.code,
+         cc.is_active,
+         cc.is_postable,
+         EXISTS (
+           SELECT 1 FROM cost_centers child
+            WHERE child.parent_id = cc.id AND child.company_id = cc.company_id AND child.is_active = true
+         ) AS has_active_children
+       FROM cost_centers cc
+       WHERE cc.company_id = $1 AND cc.id = ANY($2::uuid[])`,
+      [companyId, Array.from(costCenterIds)]
+    );
+
+    if (ccRes.rowCount !== costCenterIds.size) {
+      const foundCc = ccRes.rows.map((r) => r.id);
+      const missingCc = Array.from(costCenterIds).filter((id) => !foundCc.includes(id));
+      throw new ApiError(
+        400,
+        `One or more cost centers not found in this company: ${missingCc.join(', ')}`
+      );
+    }
+
+    for (const cc of ccRes.rows) {
+      if (!cc.is_active || !cc.is_postable) {
+        throw new ApiError(400, `Cost center ${cc.code} is inactive or non-postable`);
+      }
+      if (cc.has_active_children) {
+        throw new ApiError(400, `Cost center ${cc.code} is a group center (has child cost centers)`);
+      }
+    }
+  }
+
   return accountsRes.rows;
+};
+
+/**
+ * يتحقق من أن الفترة المالية لتاريخ القيد ليست locked أو closed قبل الترحيل/إلغاء الترحيل.
+ */
+const assertPeriodOpen = async (client, companyId, entryDate) => {
+  await assertOpenAccountingPeriod(client, companyId, entryDate, 'للقيد المحاسبي');
 };
 
 // ═══════════════════════════════════════════════════════════════
@@ -98,11 +159,15 @@ const create = async (companyId, userId, payload) => {
   try {
     await client.query('BEGIN');
     transactionStarted = true;
+    await setTenantContext(client, companyId, userId);
 
+    const projectId = await assertValidProject(client, companyId, payload.project_id || null);
     await validateLines(client, companyId, payload.lines);
+    await assertPeriodOpen(client, companyId, payload.entry_date);
 
     const entry = await JournalEntry.create(client, companyId, {
       entry_date: payload.entry_date,
+      project_id: projectId,
       description: payload.description,
       source_type: payload.source_type || 'manual',
       source_id: payload.source_id || null,
@@ -112,7 +177,7 @@ const create = async (companyId, userId, payload) => {
 
     await verifyJournalEntry(client, entry.id, 'في إنشاء القيد');
 
-    const full = await JournalEntry.findById(companyId, entry.id);
+    const full = await JournalEntry.findById(companyId, entry.id, client);
 
     await client.query('COMMIT');
     transactionStarted = false;
@@ -128,6 +193,9 @@ const create = async (companyId, userId, payload) => {
   }
 };
 
+// ═══════════════════════════════════════════════════════════════
+// SUBMIT FOR APPROVAL
+// ═══════════════════════════════════════════════════════════════
 
 const submit = async (companyId, userId, id) => {
   const client = await pool.connect();
@@ -146,6 +214,8 @@ const submit = async (companyId, userId, id) => {
       throw new ApiError(400, 'Only draft journal entries can be submitted for approval');
     }
 
+    await assertPeriodOpen(client, companyId, entry.entry_date);
+
     const sumRes = await client.query(
       `SELECT COALESCE(SUM(debit), 0)::numeric AS total_debit FROM journal_entry_lines WHERE journal_entry_id = $1`,
       [id]
@@ -162,6 +232,9 @@ const submit = async (companyId, userId, id) => {
         document_number: entry.entry_number_display || String(entry.entry_number),
         title: entry.description || `قيد يومية ${entry.entry_number_display || entry.entry_number}`,
         amount,
+        metadata: {
+          project_id: entry.project_id || null,
+        },
       },
       client
     );
@@ -181,30 +254,49 @@ const submit = async (companyId, userId, id) => {
     client.release();
   }
 };
+
 // ═══════════════════════════════════════════════════════════════
 // UPDATE (draft فقط)
 // ═══════════════════════════════════════════════════════════════
 
-const update = async (companyId, id, payload) => {
+const update = async (companyId, id, payload, userId = null) => {
   const client = await pool.connect();
   let transactionStarted = false;
   try {
     await client.query('BEGIN');
     transactionStarted = true;
-
+    await setTenantContext(client, companyId, userId);
 
     const pendingAr = await client.query(
-      `SELECT 1 FROM approval_requests WHERE entity_table = 'journal_entries' AND entity_id = $1 AND status = 'pending' LIMIT 1`,
-      [id]
+      `SELECT 1 FROM approval_requests
+       WHERE company_id = $1 AND entity_table = 'journal_entries' AND entity_id = $2 AND status = 'pending'
+       LIMIT 1`,
+      [companyId, id]
     );
     if (pendingAr.rowCount) {
       throw new ApiError(400, 'لا يمكن تعديل أو حذف قيد قيد المراجعة في مركز الموافقات');
     }
-    
-    await validateLines(client, companyId, payload.lines);
+
+    const currentRes = await client.query(
+      `SELECT entry_date, project_id FROM journal_entries WHERE id = $1 AND company_id = $2`,
+      [id, companyId]
+    );
+    if (!currentRes.rowCount) throw new ApiError(404, 'Journal entry not found');
+
+    const effectiveDate = payload.entry_date ?? currentRes.rows[0].entry_date;
+    const effectiveProjectId =
+      payload.project_id !== undefined
+        ? await assertValidProject(client, companyId, payload.project_id || null)
+        : currentRes.rows[0].project_id || null;
+
+    if (payload.lines !== undefined) {
+      await validateLines(client, companyId, payload.lines);
+    }
+    await assertPeriodOpen(client, companyId, effectiveDate);
 
     const result = await JournalEntry.update(client, companyId, id, {
       entry_date: payload.entry_date,
+      project_id: effectiveProjectId,
       description: payload.description,
       lines: payload.lines,
     });
@@ -214,7 +306,7 @@ const update = async (companyId, id, payload) => {
 
     await verifyJournalEntry(client, id, 'في تحديث القيد');
 
-    const full = await JournalEntry.findById(companyId, id);
+    const full = await JournalEntry.findById(companyId, id, client);
 
     await client.query('COMMIT');
     transactionStarted = false;
@@ -240,9 +332,10 @@ const post = async (companyId, id, userId) => {
   try {
     await client.query('BEGIN');
     transactionStarted = true;
+    await setTenantContext(client, companyId, userId);
 
     const lockRes = await client.query(
-      `SELECT id, status, source_type, company_id
+      `SELECT id, status, source_type, entry_date, project_id, approval_request_id, company_id
        FROM journal_entries
        WHERE id = $1 AND company_id = $2
        FOR UPDATE`,
@@ -254,9 +347,10 @@ const post = async (companyId, id, userId) => {
       throw new ApiError(400, `Cannot post entry in status: ${entry.status}`);
     }
 
+    await assertPeriodOpen(client, companyId, entry.entry_date);
+
     await verifyJournalEntry(client, id, 'قبل الترحيل');
 
-    // ✅ استخدام VALID_SOURCE_TYPES من JournalEntry
     if (entry.source_type && !VALID_SOURCE_TYPES.includes(entry.source_type)) {
       throw new ApiError(
         400,
@@ -289,6 +383,9 @@ const post = async (companyId, id, userId) => {
             document_number: entry.entry_number_display || String(entry.entry_number),
             title: entry.description || `قيد يومية ${entry.entry_number_display || entry.entry_number}`,
             amount: round2(sumRes.rows[0].total_debit),
+            metadata: {
+              project_id: entry.project_id || null,
+            },
           },
           client
         );
@@ -329,15 +426,17 @@ const post = async (companyId, id, userId) => {
 // UNPOST (إلغاء الترحيل)
 // ═══════════════════════════════════════════════════════════════
 
-const unpost = async (companyId, id) => {
+const unpost = async (companyId, id, userId = null) => {
   const client = await pool.connect();
   let transactionStarted = false;
   try {
     await client.query('BEGIN');
     transactionStarted = true;
+    await setTenantContext(client, companyId, userId);
 
     const lockRes = await client.query(
-      `SELECT id, status FROM journal_entries
+      `SELECT id, status, entry_date
+       FROM journal_entries
        WHERE id = $1 AND company_id = $2
        FOR UPDATE`,
       [id, companyId]
@@ -347,6 +446,8 @@ const unpost = async (companyId, id) => {
     if (entry.status !== 'posted') {
       throw new ApiError(400, `Cannot unpost entry in status: ${entry.status}`);
     }
+
+    await assertPeriodOpen(client, companyId, entry.entry_date);
 
     const result = await JournalEntry.unpost(client, companyId, id);
     if (!result) {
@@ -371,12 +472,13 @@ const unpost = async (companyId, id) => {
 // DELETE (draft فقط)
 // ═══════════════════════════════════════════════════════════════
 
-const remove = async (companyId, id) => {
+const remove = async (companyId, id, userId = null) => {
   const client = await pool.connect();
   let transactionStarted = false;
   try {
     await client.query('BEGIN');
     transactionStarted = true;
+    await setTenantContext(client, companyId, userId);
 
     const lockRes = await client.query(
       `SELECT id, status FROM journal_entries
@@ -391,17 +493,22 @@ const remove = async (companyId, id) => {
     }
 
     const pendingAr = await client.query(
-      `SELECT 1 FROM approval_requests WHERE entity_table = 'journal_entries' AND entity_id = $1 AND status = 'pending' LIMIT 1`,
-      [id]
+      `SELECT 1 FROM approval_requests
+       WHERE company_id = $1 AND entity_table = 'journal_entries' AND entity_id = $2 AND status = 'pending'
+       LIMIT 1`,
+      [companyId, id]
     );
     if (pendingAr.rowCount) {
       throw new ApiError(400, 'لا يمكن تعديل أو حذف قيد قيد المراجعة في مركز الموافقات');
     }
 
-    // ✅ حذف السطور صراحةً (في حال لا يوجد CASCADE)
     await client.query(
-      `DELETE FROM journal_entry_lines WHERE journal_entry_id = $1`,
-      [id]
+      `DELETE FROM journal_entry_lines jel
+       USING journal_entries je
+       WHERE jel.journal_entry_id = je.id
+         AND jel.journal_entry_id = $1
+         AND je.company_id = $2`,
+      [id, companyId]
     );
 
     const del = await client.query(
@@ -428,4 +535,4 @@ const remove = async (companyId, id) => {
   }
 };
 
-module.exports = { create, update, post, unpost, remove , submit };
+module.exports = { create, update, post, unpost, remove, submit };

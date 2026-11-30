@@ -45,6 +45,7 @@ const JOBS = [
   { name: 'contractExpiryJob',      module: require('./contractExpiryJob'),      enabled: envBool('ENABLE_CONTRACT_EXPIRY_JOB', true) },
   { name: 'attendanceReminderJob',  module: require('./attendanceReminderJob'),  enabled: envBool('ENABLE_ATTENDANCE_REMINDER_JOB', true) },  // 🆕
   { name: 'assetDepreciationJob', module: require('./assetDepreciationJob'), enabled: envBool('ENABLE_ASSET_DEPRECIATION_JOB', true) },
+  { name: 'serviceBillingJob',    module: require('./serviceBillingJob'),    enabled: envBool('ENABLE_SERVICE_BILLING_JOB', true),  },
 ];
 
 const startAll = async () => {   // ⬅️ يجب أن تصبح async

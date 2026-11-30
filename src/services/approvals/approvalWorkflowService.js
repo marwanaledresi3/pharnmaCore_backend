@@ -1,6 +1,7 @@
 // services/approvals/approvalWorkflowService.js
 const ApiError = require('../../errors/ApiError');
 const ApprovalWorkflow = require('../../models/ApprovalWorkflow');
+const { VALID_DOCUMENT_TYPES } = ApprovalWorkflow;
 const { withTenantTx } = require('../treasury/treasuryHelper');
 
 async function validateStepsAndConditions(client, companyId, conditions = [], steps = []) {
@@ -32,6 +33,10 @@ const getById = async (companyId, id) => {
 
 const create = async (companyId, userId, payload) => {
   return withTenantTx(companyId, userId, async (client) => {
+    if (!payload.document_type || !VALID_DOCUMENT_TYPES.includes(payload.document_type)) {
+      throw new ApiError(400, `نوع مستند غير صالح: ${payload.document_type}`);
+    }
+
     const conditions = Array.isArray(payload.conditions) ? payload.conditions : [];
     const steps = Array.isArray(payload.steps) ? payload.steps : [];
     await validateStepsAndConditions(client, companyId, conditions, steps);
@@ -109,21 +114,27 @@ const update = async (companyId, userId, id, payload) => {
     );
     if (!lock.rowCount) throw new ApiError(404, 'قالب الموافقة غير موجود');
 
+    if (payload.document_type !== undefined && !VALID_DOCUMENT_TYPES.includes(payload.document_type)) {
+      throw new ApiError(400, `نوع مستند غير صالح: ${payload.document_type}`);
+    }
+
     await client.query(
       `UPDATE approval_workflows
        SET code = COALESCE($1, code),
            name = COALESCE($2, name),
            description = COALESCE($3, description),
-           priority = COALESCE($4, priority),
-           allow_self_approval = COALESCE($5, allow_self_approval),
-           on_resubmit_mode = COALESCE($6, on_resubmit_mode),
-           auto_approve_if_no_steps = COALESCE($7, auto_approve_if_no_steps),
-           is_active = COALESCE($8, is_active)
-       WHERE id = $9 AND company_id = $10`,
+           document_type = COALESCE($4, document_type),
+           priority = COALESCE($5, priority),
+           allow_self_approval = COALESCE($6, allow_self_approval),
+           on_resubmit_mode = COALESCE($7, on_resubmit_mode),
+           auto_approve_if_no_steps = COALESCE($8, auto_approve_if_no_steps),
+           is_active = COALESCE($9, is_active)
+       WHERE id = $10 AND company_id = $11`,
       [
         payload.code ?? null,
         payload.name ? String(payload.name).trim() : null,
         payload.description ?? null,
+        payload.document_type ?? null,
         payload.priority !== undefined ? Number(payload.priority) : null,
         payload.allow_self_approval !== undefined ? Boolean(payload.allow_self_approval) : null,
         payload.on_resubmit_mode ?? null,
@@ -135,7 +146,10 @@ const update = async (companyId, userId, id, payload) => {
     );
 
     if (Array.isArray(payload.conditions)) {
-      await client.query(`DELETE FROM approval_workflow_conditions WHERE workflow_id = $1`, [id]);
+      await client.query(
+        `DELETE FROM approval_workflow_conditions WHERE workflow_id = $1 AND company_id = $2`,
+        [id, companyId]
+      );
       for (const c of payload.conditions) {
         await client.query(
           `INSERT INTO approval_workflow_conditions (company_id, workflow_id, field_name, operator, value_json)
@@ -147,7 +161,10 @@ const update = async (companyId, userId, id, payload) => {
 
     if (Array.isArray(payload.steps)) {
       await validateStepsAndConditions(client, companyId, [], payload.steps);
-      await client.query(`DELETE FROM approval_workflow_steps WHERE workflow_id = $1`, [id]);
+      await client.query(
+        `DELETE FROM approval_workflow_steps WHERE workflow_id = $1 AND company_id = $2`,
+        [id, companyId]
+      );
       for (const s of payload.steps) {
         await client.query(
           `INSERT INTO approval_workflow_steps (
@@ -185,8 +202,8 @@ const update = async (companyId, userId, id, payload) => {
 const remove = async (companyId, userId, id) => {
   return withTenantTx(companyId, userId, async (client) => {
     const used = await client.query(
-      `SELECT 1 FROM approval_requests WHERE workflow_id = $1 AND status = 'pending' LIMIT 1`,
-      [id]
+      `SELECT 1 FROM approval_requests WHERE workflow_id = $1 AND company_id = $2 AND status = 'pending' LIMIT 1`,
+      [id, companyId]
     );
     if (used.rowCount) {
       throw new ApiError(400, 'لا يمكن حذف قالب مرتبط بطلبات موافقة نشطة — قم بتعطيله بدلاً من حذفه');

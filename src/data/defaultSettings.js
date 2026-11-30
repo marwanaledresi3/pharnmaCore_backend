@@ -182,18 +182,52 @@ module.exports = [
     { key: 'notes_other_revenue_account_code',   value: '411' },  // إيرادات أخرى (لإشعار مدين)
     { key: 'notes_other_expense_account_code',   value: '518' },  // مصاريف أخرى (لإشعار مدين)
 
-      // ═══════════════════════════════════════════════════
-  // 17) مذكرات التسليم (Delivery Notes)
-  // ═══════════════════════════════════════════════════
-  { key: 'numbering_delivery_note_prefix', value: 'DN-' },
-  { key: 'delivery_note_auto_deduct_stock', value: true },
-  { key: 'delivery_note_require_signature', value: false },
-  { key: 'delivery_note_auto_invoice', value: false },
+    // ═══════════════════════════════════════════════════
+    // 17) مذكرات التسليم (Delivery Notes)
+    // ═══════════════════════════════════════════════════
+    { key: 'numbering_delivery_note_prefix', value: 'DN-' },
+    { key: 'delivery_note_auto_deduct_stock', value: true },
+    { key: 'delivery_note_require_signature', value: false },
+    { key: 'delivery_note_auto_invoice', value: false },
 
-  { key: 'approvals_enabled',                 value: true },
-{ key: 'numbering_approval_request_prefix', value: 'APR-' },
-{ key: 'numbering_custom_request_prefix',   value: 'REQ-' },
+    { key: 'approvals_enabled',                 value: true },
+    { key: 'numbering_approval_request_prefix', value: 'APR-' },
+    { key: 'numbering_custom_request_prefix',   value: 'REQ-' },
 
-    ...require('./defaultSettings-hr'),
-    ...require('./defaultSettings-fa'),
+    { key: 'numbering_bom_prefix',               value: 'BOM-' },
+    { key: 'numbering_production_order_prefix',  value: 'PRD-' },
+    { key: 'numbering_consumption_prefix',       value: 'ISS-' },
+    { key: 'numbering_production_output_prefix', value: 'OUT-' },
+    { key: 'numbering_qc_prefix',                value: 'QC-' },
+
+    // ═══════════════════════════════════════════════════
+    // 18) الخدمات وأوامر العمل (Services & Work Orders)
+    // ═══════════════════════════════════════════════════
+    { key: 'numbering_service_contract_prefix', value: 'SC-' },
+    { key: 'numbering_work_order_prefix',       value: 'WO-' },
+
+    // ═══════════════════════════════════════════════════
+    // 19) الحوكمة والتنبيهات وتجربة المستخدم (UX & Governance)
+    // ═══════════════════════════════════════════════════
+    { key: 'modules_allow_self_toggle',                 value: false },
+    { key: 'modules_auto_enable_dependencies',          value: true },
+    { key: 'modules_hide_disabled_in_sidebar',          value: true },
+    { key: 'ui_theme_mode',                             value: 'system' },
+    { key: 'ui_brand_primary_color',                    value: '#10b981' },
+    { key: 'ui_table_density',                          value: 'comfortable' },
+    { key: 'ui_enable_command_palette',                 value: true },
+    { key: 'ui_enable_keyboard_shortcuts',              value: true },
+    { key: 'ui_show_inline_accounting_hints',           value: true },
+    { key: 'ui_dashboard_auto_refresh_sec',             value: 60 },
+    { key: 'accounting_cost_center_required_on_expenses', value: false },
+    { key: 'accounting_cost_center_required_on_pl',     value: false },
+    { key: 'accounting_block_posting_closed_period',    value: true },
+    { key: 'governance_notify_owner_sensitive_actions', value: true },
+    { key: 'governance_require_cancel_reason',          value: true },
+    { key: 'alerts_budget_warning_percent',             value: 85 },
+    { key: 'alerts_contract_expiry_days',               value: 30 },
+    { key: 'alerts_billing_due_days_ahead',             value: 7 },
+
+      ...require('./defaultSettings-hr'),
+      ...require('./defaultSettings-fa'),
 ];

@@ -1,6 +1,7 @@
 // services/approvals/approvalDelegationService.js
 const ApiError = require('../../errors/ApiError');
 const ApprovalDelegation = require('../../models/ApprovalDelegation');
+const { VALID_DOCUMENT_TYPES } = require('../../models/ApprovalWorkflow');
 const { withTenantTx } = require('../treasury/treasuryHelper');
 
 const list = async (companyId, filters) => ApprovalDelegation.list(companyId, filters);
@@ -12,11 +13,18 @@ const create = async (companyId, userId, payload) => {
     if (!delegateId) throw new ApiError(400, 'المفوض إليه مطلوب');
     if (delegatorId === delegateId) throw new ApiError(400, 'لا يمكن تفويض المستخدم لنفسه');
 
+    if (payload.document_type !== undefined && payload.document_type !== null) {
+      if (!VALID_DOCUMENT_TYPES.includes(payload.document_type)) {
+        throw new ApiError(400, `نوع مستند غير صالح للتفويض: ${payload.document_type}`);
+      }
+    }
+
+    const uniqueUserIds = [...new Set([delegatorId, delegateId])];
     const uChk = await client.query(
       `SELECT id FROM users WHERE company_id = $1 AND id = ANY($2::uuid[]) AND is_active = TRUE`,
-      [companyId, [delegatorId, delegateId]]
+      [companyId, uniqueUserIds]
     );
-    if (uChk.rowCount < 2) {
+    if (uChk.rowCount < uniqueUserIds.length) {
       throw new ApiError(400, 'أحد المستخدمين غير موجود أو غير نشط في هذه الشركة');
     }
 
@@ -41,8 +49,11 @@ const deactivate = async (companyId, userId, id, isOwner = false) => {
     }
 
     const upd = await client.query(
-      `UPDATE approval_delegations SET is_active = FALSE WHERE id = $1 RETURNING *`,
-      [id]
+      `UPDATE approval_delegations
+       SET is_active = FALSE
+       WHERE id = $1 AND company_id = $2
+       RETURNING *`,
+      [id, companyId]
     );
     return upd.rows[0];
   });

@@ -9,7 +9,7 @@ const {
 const validate = require('../middlewares/validateMiddleware');
 const { body, param, query } = require('express-validator');
 
-// ✅ استيراد من المودل (مصدر واحد للحقيقة)
+// ✅ استيراد من المودل (مصدر واحد للحقيقة — يشمل قيم Migration 013)
 const { VALID_SOURCE_TYPES } = require('../models/JournalEntry');
 
 router.use(authenticate, requireCompany);
@@ -19,11 +19,13 @@ const STATUSES = ['draft', 'posted'];
 const linesValidator = [
   body('entry_date').isISO8601(),
   body('description').optional().isString().trim().isLength({ max: 1000 }),
+  body('project_id').optional({ nullable: true }).isUUID(),
   body('source_type').optional().isIn(VALID_SOURCE_TYPES),
   body('source_id').optional({ nullable: true }).isUUID(),
 
   body('lines').isArray({ min: 2 }).withMessage('At least 2 lines are required'),
   body('lines.*.account_id').isUUID(),
+  body('lines.*.cost_center_id').optional({ nullable: true }).isUUID(),
   body('lines.*.debit').optional().isFloat({ min: 0 }),
   body('lines.*.credit').optional().isFloat({ min: 0 }),
   body('lines.*.description').optional().isString().trim().isLength({ max: 500 }),
@@ -80,6 +82,41 @@ const linesValidator = [
  *             - goods_receipt
  *             - credit_note
  *             - debit_note
+ *             - payroll
+ *             - depreciation
+ *             - asset_disposal
+ *             - asset_purchase
+ *             - asset_maintenance
+ *             - custody
+ *             - custody_settlement
+ *             - advance
+ *             - advance_payment
+ *             - cash_transfer
+ *             - cash_transfer_dispatch
+ *             - cash_transfer_receipt
+ *             - bank_transaction
+ *             - bank_opening
+ *             - cash_register_opening
+ *             - cheque
+ *             - cash_shift_variance
+ *             - bank_reconciliation
+ *             - manufacturing
+ *             - production_order
+ *             - material_issue
+ *             - production_receipt
+ *             - scrap
+ *             - service_contract
+ *             - work_order
+ *             - project_cost
+ *             - progress_claim
+ *             - subcontractor_bill
+ *             - period_closing
+ *       - in: query
+ *         name: cost_center_id
+ *         schema: { type: string, format: uuid }
+ *       - in: query
+ *         name: project_id
+ *         schema: { type: string, format: uuid }
  *       - in: query
  *         name: date_from
  *         schema: { type: string, format: date }
@@ -114,7 +151,9 @@ const linesValidator = [
  *                         properties:
  *                           id: { type: string, format: uuid }
  *                           entry_number: { type: integer }
+ *                           entry_number_display: { type: string }
  *                           entry_date: { type: string, format: date }
+ *                           project_id: { type: string, format: uuid, nullable: true }
  *                           description: { type: string }
  *                           source_type: { type: string }
  *                           status: { type: string }
@@ -132,6 +171,8 @@ router.get(
   [
     query('status').optional().isIn(STATUSES),
     query('source_type').optional().isIn(VALID_SOURCE_TYPES),
+    query('cost_center_id').optional().isUUID(),
+    query('project_id').optional().isUUID(),
     query('date_from').optional().isISO8601(),
     query('date_to').optional().isISO8601(),
     query('search').optional().isString().trim().isLength({ max: 200 }),
@@ -160,6 +201,12 @@ router.get(
  *       - in: query
  *         name: date_to
  *         schema: { type: string, format: date }
+ *       - in: query
+ *         name: cost_center_id
+ *         schema: { type: string, format: uuid }
+ *       - in: query
+ *         name: project_id
+ *         schema: { type: string, format: uuid }
  *       - in: query
  *         name: include_zero_balances
  *         schema: { type: string, enum: ['true', 'false'], default: 'false' }
@@ -200,6 +247,8 @@ router.get(
   [
     query('date_from').optional().isISO8601(),
     query('date_to').optional().isISO8601(),
+    query('cost_center_id').optional().isUUID(),
+    query('project_id').optional().isUUID(),
     query('include_zero_balances').optional().isIn(['true', 'false']),
   ],
   validate,
@@ -249,6 +298,7 @@ router.get(
  *       - 2 سطر على الأقل.
  *       - متوازن (`sum(debit) = sum(credit)`).
  *       - كل حساب موجود + نشط + postable.
+ *       - مركز التكلفة (إن وُجد) يتبع الشركة ونشط وقابل للترحيل.
  *       - `source_type` صالح (إن وُجد).
  *     tags: [JournalEntries]
  *     security:
@@ -266,6 +316,10 @@ router.get(
  *                 format: date
  *               description:
  *                 type: string
+ *               project_id:
+ *                 type: string
+ *                 format: uuid
+ *                 nullable: true
  *               source_type:
  *                 type: string
  *                 enum:
@@ -285,6 +339,35 @@ router.get(
  *                   - goods_receipt
  *                   - credit_note
  *                   - debit_note
+ *                   - payroll
+ *                   - depreciation
+ *                   - asset_disposal
+ *                   - asset_purchase
+ *                   - asset_maintenance
+ *                   - custody
+ *                   - custody_settlement
+ *                   - advance
+ *                   - advance_payment
+ *                   - cash_transfer
+ *                   - cash_transfer_dispatch
+ *                   - cash_transfer_receipt
+ *                   - bank_transaction
+ *                   - bank_opening
+ *                   - cash_register_opening
+ *                   - cheque
+ *                   - cash_shift_variance
+ *                   - bank_reconciliation
+ *                   - manufacturing
+ *                   - production_order
+ *                   - material_issue
+ *                   - production_receipt
+ *                   - scrap
+ *                   - service_contract
+ *                   - work_order
+ *                   - project_cost
+ *                   - progress_claim
+ *                   - subcontractor_bill
+ *                   - period_closing
  *               lines:
  *                 type: array
  *                 minItems: 2
@@ -295,6 +378,10 @@ router.get(
  *                     account_id:
  *                       type: string
  *                       format: uuid
+ *                     cost_center_id:
+ *                       type: string
+ *                       format: uuid
+ *                       nullable: true
  *                     debit:
  *                       type: number
  *                       minimum: 0
@@ -312,6 +399,7 @@ router.get(
  *                 source_type: manual
  *                 lines:
  *                   - account_id: "550e8400-e29b-41d4-a716-446655440000"
+ *                     cost_center_id: "770e8400-e29b-41d4-a716-446655440000"
  *                     debit: 1000
  *                     credit: 0
  *                   - account_id: "660e8400-e29b-41d4-a716-446655440000"
@@ -324,7 +412,7 @@ router.get(
  *         description: |
  *           - أقل من 2 سطر
  *           - غير متوازن
- *           - حساب غير نشط
+ *           - حساب غير نشط أو مركز تكلفة غير صالح
  */
 router.post(
   '/',
@@ -333,7 +421,6 @@ router.post(
   validate,
   ctrl.create
 );
-
 
 // ═══════════════════════════════════════════════════════════════════════════
 // PATCH /journal-entries/:id — تعديل
@@ -362,6 +449,10 @@ router.post(
  *                 format: date
  *               description:
  *                 type: string
+ *               project_id:
+ *                 type: string
+ *                 format: uuid
+ *                 nullable: true
  *               lines:
  *                 type: array
  *                 minItems: 2
@@ -371,6 +462,10 @@ router.post(
  *                     account_id:
  *                       type: string
  *                       format: uuid
+ *                     cost_center_id:
+ *                       type: string
+ *                       format: uuid
+ *                       nullable: true
  *                     debit:
  *                       type: number
  *                     credit:
@@ -380,7 +475,7 @@ router.post(
  *         description: تم التعديل
  *       400:
  *         description: |
- *           - القيد مرحّل
+ *           - القيد مرحّل أو الفترة المالية مقفلة/مغلقة
  *           - بيانات غير صالحة
  *       404:
  *         description: القيد غير موجود
@@ -392,8 +487,10 @@ router.patch(
     param('id').isUUID(),
     body('entry_date').optional().isISO8601(),
     body('description').optional().isString().trim().isLength({ max: 1000 }),
+    body('project_id').optional({ nullable: true }).isUUID(),
     body('lines').optional().isArray({ min: 2 }),
     body('lines.*.account_id').if(body('lines').exists()).isUUID(),
+    body('lines.*.cost_center_id').if(body('lines').exists()).optional({ nullable: true }).isUUID(),
     body('lines.*.debit').if(body('lines').exists()).optional().isFloat({ min: 0 }),
     body('lines.*.credit').if(body('lines').exists()).optional().isFloat({ min: 0 }),
     body('lines.*.description').if(body('lines').exists()).optional().isString().trim().isLength({ max: 500 }),
@@ -403,6 +500,7 @@ router.patch(
 );
 
 router.post('/:id/submit', authorize('journal_entries.create'), [param('id').isUUID()], validate, ctrl.submit);
+
 // ═══════════════════════════════════════════════════════════════════════════
 // POST /journal-entries/:id/post — ترحيل
 // ═══════════════════════════════════════════════════════════════════════════
@@ -415,7 +513,8 @@ router.post('/:id/submit', authorize('journal_entries.create'), [param('id').isU
  *       **التحققات:**
  *       - 2 سطر على الأقل.
  *       - متوازن.
- *       - source_type صالح (إن وُجد).
+ *       - الفترة المالية غير مقفلة أو مغلقة (`locked` / `closed`).
+ *       - `source_type` صالح (إن وُجد).
  *     tags: [JournalEntries]
  *     security:
  *       - bearerAuth: []
@@ -429,7 +528,7 @@ router.post('/:id/submit', authorize('journal_entries.create'), [param('id').isU
  *         description: تم الترحيل
  *       400:
  *         description: |
- *           - القيد ليس draft
+ *           - القيد ليس draft أو الفترة المالية مقفلة/مغلقة
  *           - غير متوازن
  *           - source_type غير صالح
  */
@@ -461,7 +560,7 @@ router.post(
  *       200:
  *         description: تم إلغاء الترحيل
  *       400:
- *         description: القيد ليس مرحّلاً
+ *         description: القيد ليس مرحّلاً أو الفترة المالية مقفلة/مغلقة
  */
 router.post(
   '/:id/unpost',

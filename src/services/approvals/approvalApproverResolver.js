@@ -18,7 +18,8 @@ async function resolveStepApprover(client, companyId, step, context) {
     const r = await client.query(
       `SELECT mgr.user_id AS manager_user_id
        FROM employees emp
-       JOIN employees mgr ON mgr.id = emp.manager_id
+       JOIN employees mgr ON mgr.id = emp.manager_id AND mgr.company_id = emp.company_id
+       JOIN users u ON u.id = mgr.user_id AND u.company_id = emp.company_id AND u.is_active = TRUE
        WHERE emp.company_id = $1 AND emp.user_id = $2 AND mgr.user_id IS NOT NULL
        LIMIT 1`,
       [companyId, requested_by]
@@ -37,7 +38,8 @@ async function resolveStepApprover(client, companyId, step, context) {
       const dRes = await client.query(
         `SELECT mgr.user_id AS dept_mgr_user_id
          FROM departments d
-         JOIN employees mgr ON mgr.id = d.manager_id
+         JOIN employees mgr ON mgr.id = d.manager_id AND mgr.company_id = d.company_id
+         JOIN users u ON u.id = mgr.user_id AND u.company_id = d.company_id AND u.is_active = TRUE
          WHERE d.company_id = $1 AND d.id = $2 AND mgr.user_id IS NOT NULL
          LIMIT 1`,
         [companyId, deptId]
@@ -58,7 +60,7 @@ async function resolveStepApprover(client, companyId, step, context) {
         `SELECT u.id
          FROM users u
          JOIN user_roles ur ON ur.user_id = u.id
-         JOIN roles r ON r.id = ur.role_id
+         JOIN roles r ON r.id = ur.role_id AND r.company_id = u.company_id
          WHERE u.company_id = $1 AND u.branch_id = $2 AND u.is_active = TRUE
            AND r.name IN ('Manager', 'Branch Manager', 'Owner')
          ORDER BY (r.name = 'Branch Manager') DESC, u.created_at ASC
@@ -75,7 +77,7 @@ async function resolveStepApprover(client, companyId, step, context) {
       `SELECT u.id
        FROM users u
        JOIN user_roles ur ON ur.user_id = u.id
-       JOIN roles r ON r.id = ur.role_id
+       JOIN roles r ON r.id = ur.role_id AND r.company_id = u.company_id
        WHERE u.company_id = $1 AND u.is_active = TRUE AND r.name IN ('Manager', 'Owner')
        ORDER BY (r.name = 'Manager') DESC, u.created_at ASC
        LIMIT 1`,

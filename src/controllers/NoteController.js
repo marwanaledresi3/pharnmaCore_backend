@@ -10,7 +10,6 @@ const list = asyncHandler(async (req, res) => {
 });
 
 const getOne = asyncHandler(async (req, res) => {
-  const { pool } = require('../config/pool');
   const client = await pool.connect();
   try {
     const note = await service.getById(client, req.user.company_id, req.params.id);

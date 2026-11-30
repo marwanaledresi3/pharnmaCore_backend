@@ -123,6 +123,7 @@ router.get(
   authorize('asset_maintenance.view'),
   [
     query('asset_id').optional().isUUID(),
+    query('cost_center_id').optional().isUUID(),
     query('date_from').optional().isISO8601(),
     query('date_to').optional().isISO8601(),
   ],
@@ -135,6 +136,7 @@ router.post(
   authorize('asset_maintenance.create'),
   [
     body('asset_id').isUUID(),
+    body('cost_center_id').optional({ nullable: true }).isUUID(),
     body('maintenance_date').optional().isISO8601(),
     body('maintenance_type').optional().isIn(['routine', 'repair', 'upgrade', 'inspection', 'overhaul']),
     body('cost').optional().isFloat({ min: 0 }),
@@ -174,6 +176,7 @@ router.post(
   authorize('asset_disposals.create'),
   [
     body('asset_id').isUUID(),
+    body('cost_center_id').optional({ nullable: true }).isUUID(),
     body('disposal_date').optional().isISO8601(),
     body('disposal_type').optional().isIn(['sale', 'scrap', 'write_off', 'donation']),
     body('proceeds_amount').optional().isFloat({ min: 0 }),
@@ -197,6 +200,7 @@ router.get(
     query('category_id').optional().isUUID(),
     query('branch_id').optional().isUUID(),
     query('department_id').optional().isUUID(),
+    query('cost_center_id').optional().isUUID(),
     query('status').optional().isIn([
       'active', 'under_maintenance', 'disposed', 'sold', 'written_off',
       'fully_depreciated', 'inactive',
@@ -219,6 +223,7 @@ router.post(
     body('category_id').isUUID(),
     body('branch_id').optional({ nullable: true }).isUUID(),
     body('department_id').optional({ nullable: true }).isUUID(),
+    body('cost_center_id').optional({ nullable: true }).isUUID(),
     body('custodian_employee_id').optional({ nullable: true }).isUUID(),
     body('supplier_id').optional({ nullable: true }).isUUID(),
     body('serial_number').optional({ nullable: true }).isString().trim().isLength({ max: 100 }),
@@ -259,6 +264,7 @@ router.patch(
     body('description').optional({ nullable: true }).isString().trim().isLength({ max: 1000 }),
     body('branch_id').optional({ nullable: true }).isUUID(),
     body('department_id').optional({ nullable: true }).isUUID(),
+    body('cost_center_id').optional({ nullable: true }).isUUID(),
     body('custodian_employee_id').optional({ nullable: true }).isUUID(),
     body('serial_number').optional({ nullable: true }).isString().trim().isLength({ max: 100 }),
     body('barcode').optional({ nullable: true }).isString().trim().isLength({ max: 100 }),
@@ -287,6 +293,7 @@ router.post(
     param('id').isUUID(),
     body('branch_id').optional({ nullable: true }).isUUID(),
     body('department_id').optional({ nullable: true }).isUUID(),
+    body('cost_center_id').optional({ nullable: true }).isUUID(),
     body('custodian_employee_id').optional({ nullable: true }).isUUID(),
     body('notes').optional({ nullable: true }).isString().trim().isLength({ max: 500 }),
   ],
@@ -299,6 +306,7 @@ router.post(
   authorize('asset_maintenance.create'),
   [
     param('id').isUUID(),
+    body('cost_center_id').optional({ nullable: true }).isUUID(),
     body('maintenance_date').optional().isISO8601(),
     body('maintenance_type').optional().isIn(['routine', 'repair', 'upgrade', 'inspection', 'overhaul']),
     body('cost').optional().isFloat({ min: 0 }),
@@ -322,6 +330,7 @@ router.post(
   authorize('asset_disposals.create'),
   [
     param('id').isUUID(),
+    body('cost_center_id').optional({ nullable: true }).isUUID(),
     body('disposal_date').optional().isISO8601(),
     body('disposal_type').optional().isIn(['sale', 'scrap', 'write_off', 'donation']),
     body('proceeds_amount').optional().isFloat({ min: 0 }),

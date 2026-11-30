@@ -26,10 +26,13 @@ const bootstrap = async (client, companyId, options = {}) => {
   // 4) المستودع الرئيسي
   await createDefaultWarehouse(client, companyId);
 
-  // 5) الأدوار الافتراضية
+  // 5) مركز التكلفة الافتراضي
+  await createDefaultCostCenter(client, companyId);
+
+  // 6) الأدوار الافتراضية
   const roles = await createDefaultRoles(client, companyId);
 
-  // 6) إعدادات الشركة
+  // 7) إعدادات الشركة
   await createDefaultSettings(client, companyId, options);
 
   return { accountIds, defaultCashRegister, roles };
@@ -121,9 +124,21 @@ const createDefaultTaxRate = async (client, companyId) => {
  */
 const createDefaultWarehouse = async (client, companyId) => {
   await client.query(
-    `INSERT INTO warehouses (company_id, name, location, is_active)
-     VALUES ($1, 'المستودع الرئيسي', NULL, TRUE)
+    `INSERT INTO warehouses (company_id, name, location, warehouse_type, is_active)
+     VALUES ($1, 'المستودع الرئيسي', NULL, 'main', TRUE)
      ON CONFLICT (company_id, name) DO NOTHING`,
+    [companyId]
+  );
+};
+
+/**
+ * مركز التكلفة الافتراضي للشركة
+ */
+const createDefaultCostCenter = async (client, companyId) => {
+  await client.query(
+    `INSERT INTO cost_centers (company_id, code, name, is_active)
+     VALUES ($1, 'CC-MAIN', 'مركز التكلفة الرئيسي', TRUE)
+     ON CONFLICT DO NOTHING`,
     [companyId]
   );
 };
@@ -171,5 +186,43 @@ const createDefaultSettings = async (client, companyId, options = {}) => {
     default_currency: options.defaultCurrencyId || null,
   });
 };
+const setupDefaultIndustryAndModules = async (client, companyId, options = {}) => {
+  const industryIds = new Set(Array.isArray(options.industryIds) ? options.industryIds.filter(Boolean) : []);
+  let primaryIndustryId = options.industryId || null;
 
+  if (!primaryIndustryId) {
+    const code = options.industryCode || 'commercial';
+    const indRes = await client.query(
+      `SELECT id FROM industries WHERE code = $1 AND is_active = TRUE LIMIT 1`,
+      [code]
+    );
+    primaryIndustryId = indRes.rows[0]?.id || null;
+  }
+
+  if (primaryIndustryId) {
+    industryIds.add(primaryIndustryId);
+
+    for (const indId of industryIds) {
+      await client.query(
+        `INSERT INTO company_industries (company_id, industry_id, is_primary, created_by)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (company_id, industry_id) DO NOTHING`,
+        [companyId, indId, indId === primaryIndustryId, options.createdBy || null]
+      );
+
+      await client.query(
+        `SELECT public.fn_apply_industry_presets($1, $2, $3)`,
+        [companyId, indId, options.createdBy || null]
+      );
+    }
+  }
+};
+
+const setupCurrentFiscalYear = async (client, companyId) => {
+  const currentYear = new Date().getUTCFullYear();
+  await client.query(
+    `SELECT public.fn_create_fiscal_year_with_periods($1, $2)`,
+    [companyId, currentYear]
+  );
+};
 module.exports = { bootstrap };

@@ -15,6 +15,7 @@ if (!SECRET) {
 class WebSocketService {
   constructor() {
     this.wss = null;
+    this.heartbeatInterval = null;
     /** Map<companyId, Set<WebSocket>> */
     this.connections = new Map();
     /** Map<userId, Set<WebSocket>> */
@@ -26,12 +27,12 @@ class WebSocketService {
    */
   init(httpServer) {
     if (!SECRET) return;
+    if (this.wss) return;
 
     this.wss = new WebSocketServer({ noServer: true });
 
     // معالجة upgrade يدوياً لتمرير المصادقة
     httpServer.on('upgrade', (req, socket, head) => {
-      // فقط مسار /ws
       const { pathname } = url.parse(req.url);
       if (pathname !== '/ws') {
         socket.destroy();
@@ -44,7 +45,6 @@ class WebSocketService {
       if (authHeader && authHeader.startsWith('Bearer ')) {
         token = authHeader.slice(7);
       } else {
-        // أو من query
         const parsed = url.parse(req.url, true);
         token = parsed.query?.token || null;
       }
@@ -67,7 +67,7 @@ class WebSocketService {
       // التحقق من company_id
       const companyId = payload.company_id || payload.companyId;
       const userId = payload.id || payload.userId;
-      if (!companyId) {
+      if (!companyId || !userId) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;
@@ -83,7 +83,6 @@ class WebSocketService {
     this.wss.on('connection', (ws, req) => {
       const { company_id, id } = req.user;
 
-      // سجل الاتصال
       if (!this.connections.has(company_id)) {
         this.connections.set(company_id, new Set());
       }
@@ -96,17 +95,16 @@ class WebSocketService {
 
       console.log(`[ws] connected: user=${id} company=${company_id}`);
 
-      // Ping/pong لمراقبة الحياة
       ws.isAlive = true;
-      ws.on('pong', () => { ws.isAlive = true; });
+      ws.on('pong', () => {
+        ws.isAlive = true;
+      });
 
-      // إرسال تأكيد الاتصال
       ws.send(JSON.stringify({
         type: 'connected',
         timestamp: new Date().toISOString(),
       }));
 
-      // استقبال رسائل من العميل (ping يدوي)
       ws.on('message', (raw) => {
         try {
           const msg = JSON.parse(raw.toString());
@@ -119,8 +117,18 @@ class WebSocketService {
       });
 
       ws.on('close', () => {
-        this.connections.get(company_id)?.delete(ws);
-        this.userConnections.get(id)?.delete(ws);
+        const companySockets = this.connections.get(company_id);
+        if (companySockets) {
+          companySockets.delete(ws);
+          if (companySockets.size === 0) this.connections.delete(company_id);
+        }
+
+        const userSockets = this.userConnections.get(id);
+        if (userSockets) {
+          userSockets.delete(ws);
+          if (userSockets.size === 0) this.userConnections.delete(id);
+        }
+
         console.log(`[ws] disconnected: user=${id} company=${company_id}`);
       });
 
@@ -130,7 +138,8 @@ class WebSocketService {
     });
 
     // Heartbeat كل 30 ثانية
-    setInterval(() => {
+    this.heartbeatInterval = setInterval(() => {
+      if (!this.wss) return;
       this.wss.clients.forEach((ws) => {
         if (ws.isAlive === false) return ws.terminate();
         ws.isAlive = false;
@@ -173,7 +182,7 @@ class WebSocketService {
     const message = JSON.stringify(payload);
     let sent = 0;
     for (const ws of sockets) {
-      if (ws.readyState === 1) {
+      if (ws.readyState === 1 /* OPEN */) {
         try {
           ws.send(message);
           sent++;
@@ -183,6 +192,22 @@ class WebSocketService {
       }
     }
     return sent;
+  }
+
+  /**
+   * إغلاق الخادم وتنظيف المؤقت والاتصالات.
+   */
+  close() {
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = null;
+    }
+    if (this.wss) {
+      this.wss.close();
+      this.wss = null;
+    }
+    this.connections.clear();
+    this.userConnections.clear();
   }
 
   /**

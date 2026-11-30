@@ -19,6 +19,46 @@ async function setAuditContext(client, companyId, userId) {
   }
 }
 
+async function assertCostCenterValid(client, companyId, costCenterId) {
+  if (!costCenterId) return;
+
+  const res = await client.query(
+    `SELECT id, is_active
+       FROM cost_centers
+      WHERE id = $1 AND company_id = $2
+      LIMIT 1`,
+    [costCenterId, companyId]
+  );
+
+  if (!res.rowCount) {
+    throw new ApiError(400, 'مركز التكلفة (cost_center_id) غير موجود في هذه الشركة');
+  }
+  if (res.rows[0].is_active === false) {
+    throw new ApiError(400, 'مركز التكلفة (cost_center_id) غير نشط');
+  }
+}
+
+async function assertPeriodOpen(client, companyId, entryDate) {
+  if (!entryDate) return;
+
+  const res = await client.query(
+    `SELECT id, name, status
+       FROM accounting_periods
+      WHERE company_id = $1
+        AND $2::date BETWEEN start_date AND end_date
+      LIMIT 1`,
+    [companyId, entryDate]
+  );
+
+  const period = res.rows[0];
+  if (period && ['locked', 'closed'].includes(period.status)) {
+    throw new ApiError(
+      400,
+      `لا يمكن ترحيل قيد شراء الأصل في فترة مالية ${period.status} (${period.name})`
+    );
+  }
+}
+
 const createAsset = async (companyId, userId, payload) => {
   const client = await pool.connect();
   let transactionStarted = false;
@@ -41,6 +81,13 @@ const createAsset = async (companyId, userId, payload) => {
     }
     const category = catRes.rows[0];
 
+    await assertCostCenterValid(client, companyId, payload.cost_center_id);
+
+    const pDate = payload.purchase_date || new Date().toISOString().slice(0, 10);
+    if (payload.auto_journal) {
+      await assertPeriodOpen(client, companyId, pDate);
+    }
+
     // توليد رقم الأصل عبر NumberingService
     const assetNumber = await NumberingService.next(client, companyId, 'fixed_asset', {
       prefix: 'FA-',
@@ -49,6 +96,7 @@ const createAsset = async (companyId, userId, payload) => {
 
     const asset = await FixedAsset.create(client, companyId, {
       ...payload,
+      cost_center_id: payload.cost_center_id || null,
       asset_number: assetNumber,
       useful_life_years: payload.useful_life_years ?? category.useful_life_years,
       depreciation_method: payload.depreciation_method ?? category.depreciation_method,
@@ -71,17 +119,19 @@ const createAsset = async (companyId, userId, payload) => {
 
       const targetAssetAccountId = category.asset_account_id || accMap['1213'] || accMap['1200'];
       const cost = round2(asset.purchase_cost);
-      const pDate = payload.purchase_date || new Date().toISOString().slice(0, 10);
+      const costCenterId = asset.cost_center_id || payload.cost_center_id || null;
 
       const lines = [
         {
           account_id: targetAssetAccountId,
+          cost_center_id: costCenterId,
           debit: cost,
           credit: 0,
           description: `شراء أصل ثابت ${asset.asset_number} - ${asset.name}`,
         },
         {
           account_id: payload.payment_account_id,
+          cost_center_id: costCenterId,
           debit: 0,
           credit: cost,
           description: `سداد/التزام شراء أصل ثابت ${asset.asset_number}`,
@@ -135,6 +185,10 @@ const updateAsset = async (companyId, userId, id, payload) => {
     transactionStarted = true;
     await setAuditContext(client, companyId, userId);
 
+    if (payload.cost_center_id !== undefined) {
+      await assertCostCenterValid(client, companyId, payload.cost_center_id);
+    }
+
     const updated = await FixedAsset.update(client, companyId, id, payload);
     if (!updated) throw new ApiError(404, 'الأصل الثابت غير موجود');
 
@@ -154,11 +208,12 @@ const updateAsset = async (companyId, userId, id, payload) => {
 };
 
 const transferCustody = async (companyId, userId, id, payload) => {
-  const { branch_id, department_id, custodian_employee_id, notes } = payload;
+  const { branch_id, department_id, cost_center_id, custodian_employee_id, notes } = payload;
 
   return await updateAsset(companyId, userId, id, {
     branch_id,
     department_id,
+    cost_center_id,
     custodian_employee_id,
     notes,
   });
