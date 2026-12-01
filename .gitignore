@@ -58,3 +58,4 @@ ControllerPdf/
 pdfService1.js
 pdfService2.js
 
+src/migrations/run.sql

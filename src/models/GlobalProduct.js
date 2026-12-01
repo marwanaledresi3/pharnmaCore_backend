@@ -43,125 +43,150 @@ class GlobalProduct {
   //     requires_prescription, manufacturer, atc_code
   //   - pagination
   // ═══════════════════════════════════════════════════════════════════════
-  static async search({
-    search,
-    product_type,
-    status = 'active',
-    is_verified,
-    is_otc,
-    requires_prescription,
-    atc_code,
-    manufacturer,
-    category,
-    page = 1,
-    limit = 20,
-  } = {}) {
-    const { page: pg, limit: lm, offset } = paginate(page, limit);
-    const params = [];
-    const conds = [];
+ 
+static async search({
+  search,
+  product_type,
+  status = 'active',
+  is_verified,
+  is_otc,
+  requires_prescription,
+  atc_code,
+  manufacturer,
+  category,
+  page = 1,
+  limit = 20,
+} = {}) {
+  const { page: pg, limit: lm, offset } = paginate(page, limit);
 
-    // ─── بحث نصي ─────────────────────────────────────────────────────
-    let exactMatchParam = null;
-    if (search && String(search).trim() !== '') {
-      const term = String(search).trim();
-      params.push(`%${term}%`);
-      exactMatchParam = params.length;
-      const p = params.length;
+  const params = [];
+  const conds = [];
 
-      conds.push(`(
-        name                ILIKE $${p}
-        OR name_en          ILIKE $${p}
-        OR name_ar          ILIKE $${p}
-        OR scientific_name  ILIKE $${p}
-        OR active_ingredient ILIKE $${p}
-        OR barcode          ILIKE $${p}
-        OR sku              ILIKE $${p}
-        OR atc_code         ILIKE $${p}
-        OR manufacturer     ILIKE $${p}
-      )`);
-    }
+  // ─── البحث النصي ─────────────────────────────────────────────
+  
+// ─── البحث النصي ─────────────────────────────────────────────
+let exactTermParam = null;
 
-    // ─── فلاتر مباشرة ─────────────────────────────────────────────────
-    if (product_type) {
-      params.push(product_type);
-      conds.push(`product_type = $${params.length}`);
-    }
-    if (status) {
-      params.push(status);
-      conds.push(`status = $${params.length}`);
-    }
-    if (typeof is_verified === 'boolean') {
-      params.push(is_verified);
-      conds.push(`is_verified = $${params.length}`);
-    }
-    if (typeof is_otc === 'boolean') {
-      params.push(is_otc);
-      conds.push(`is_otc = $${params.length}`);
-    }
-    if (typeof requires_prescription === 'boolean') {
-      params.push(requires_prescription);
-      conds.push(`requires_prescription = $${params.length}`);
-    }
-    if (atc_code) {
-      params.push(`${atc_code}%`);
-      conds.push(`atc_code LIKE $${params.length}`);
-    }
-    if (manufacturer) {
-      params.push(`%${manufacturer}%`);
-      conds.push(`manufacturer ILIKE $${params.length}`);
-    }
-    if (category) {
-      params.push(category);
-      conds.push(`category = $${params.length}`);
-    }
+if (search && String(search).trim() !== '') {
+  const term = String(search).trim();
 
-    const whereClause = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+  params.push(term);
+  exactTermParam = params.length;
 
-    // ─── الترتيب: مطابقة تامة أولاً ────────────────────────────────────
-    let orderClause = `name ASC`;
-    if (exactMatchParam) {
-      orderClause = `
-        CASE
-          WHEN name = $${exactMatchParam} THEN 0
-          WHEN name ILIKE $${exactMatchParam} THEN 1
-          ELSE 2
-        END,
-        name ASC
-      `;
-    }
+  const p = exactTermParam;
 
-    params.push(lm, offset);
+  conds.push(`(
+    name                 ILIKE ('%' || $${p}::text || '%')
+    OR name_en           ILIKE ('%' || $${p}::text || '%')
+    OR name_ar           ILIKE ('%' || $${p}::text || '%')
+    OR scientific_name   ILIKE ('%' || $${p}::text || '%')
+    OR active_ingredient ILIKE ('%' || $${p}::text || '%')
+    OR barcode           ILIKE ('%' || $${p}::text || '%')
+    OR sku               ILIKE ('%' || $${p}::text || '%')
+    OR atc_code          ILIKE ('%' || $${p}::text || '%')
+    OR manufacturer      ILIKE ('%' || $${p}::text || '%')
+  )`);
+}
 
-    const rows = await pool.query(
-      `SELECT ${this.SUMMARY_COLUMNS}
-       FROM global_products
-       ${whereClause}
-       ORDER BY ${orderClause}
-       LIMIT $${params.length - 1} OFFSET $${params.length}`,
-      params
-    );
 
-    // ─── العدد الكلي ──────────────────────────────────────────────────
-    const countParams = params.slice(0, -2);
-    const countRes = await pool.query(
-      `SELECT COUNT(*)::int AS total
-       FROM global_products
-       ${whereClause}`,
-      countParams
-    );
-
-    const total = countRes.rows[0].total;
-
-    return {
-      items: rows.rows,
-      pagination: {
-        page: pg,
-        limit: lm,
-        total,
-        pages: Math.ceil(total / lm),
-      },
-    };
+  // ─── الفلاتر ─────────────────────────────────────────────────
+  if (product_type) {
+    params.push(product_type);
+    conds.push(`product_type = $${params.length}`);
   }
+
+  if (status) {
+    params.push(status);
+    conds.push(`status = $${params.length}`);
+  }
+
+  if (typeof is_verified === 'boolean') {
+    params.push(is_verified);
+    conds.push(`is_verified = $${params.length}`);
+  }
+
+  if (typeof is_otc === 'boolean') {
+    params.push(is_otc);
+    conds.push(`is_otc = $${params.length}`);
+  }
+
+  if (typeof requires_prescription === 'boolean') {
+    params.push(requires_prescription);
+    conds.push(`requires_prescription = $${params.length}`);
+  }
+
+  if (atc_code) {
+    params.push(`${atc_code}%`);
+    conds.push(`atc_code LIKE $${params.length}`);
+  }
+
+  if (manufacturer) {
+    params.push(`%${manufacturer}%`);
+    conds.push(`manufacturer ILIKE $${params.length}`);
+  }
+
+  if (category) {
+    params.push(category);
+    conds.push(`category = $${params.length}`);
+  }
+
+  const whereClause = conds.length
+    ? `WHERE ${conds.join(' AND ')}`
+    : '';
+
+  // ─── ترتيب النتائج ──────────────────────────────────────────
+  let orderClause = 'name ASC';
+
+  if (exactTermParam) {
+    orderClause = `
+      CASE
+        WHEN LOWER(name) = LOWER($${exactTermParam}::text)
+          OR barcode = $${exactTermParam}::text THEN 0
+
+        WHEN name ILIKE ($${exactTermParam}::text || '%')
+          OR name_en ILIKE ($${exactTermParam}::text || '%')
+          THEN 1
+
+        ELSE 2
+      END,
+      name ASC
+    `;
+  }
+
+  // ─── جلب النتائج ────────────────────────────────────────────
+  const queryParams = [...params, lm, offset];
+
+  const rows = await pool.query(
+    `SELECT ${this.SUMMARY_COLUMNS}
+     FROM global_products
+     ${whereClause}
+     ORDER BY ${orderClause}
+     LIMIT $${queryParams.length - 1}
+     OFFSET $${queryParams.length}`,
+    queryParams
+  );
+
+  // ─── العدد الإجمالي ─────────────────────────────────────────
+  const countRes = await pool.query(
+    `SELECT COUNT(*)::int AS total
+     FROM global_products
+     ${whereClause}`,
+    params
+  );
+
+  const total = countRes.rows[0].total;
+
+  return {
+    items: rows.rows,
+    pagination: {
+      page: pg,
+      limit: lm,
+      total,
+      pages: Math.ceil(total / lm),
+    },
+  };
+}
+
 
   // ═══════════════════════════════════════════════════════════════════════
   // جلب منتج واحد بكل تفاصيله

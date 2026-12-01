@@ -99,7 +99,17 @@ async function autoContributeToCatalog(client, companyId, data) {
       `SELECT * FROM global_products WHERE barcode = $1 LIMIT 1`,
       [data.barcode]
     );
-    if (existing.rowCount) return existing.rows[0];
+    if (existing.rowCount) {
+      let gpRow = existing.rows[0];
+      if (gpRow.status === 'merged' && gpRow.merged_into_id) {
+        const target = await client.query(
+          `SELECT * FROM global_products WHERE id = $1 LIMIT 1`,
+          [gpRow.merged_into_id]
+        );
+        if (target.rowCount) gpRow = target.rows[0];
+      }
+      return gpRow;
+    }
 
     const inserted = await client.query(
       `INSERT INTO global_products (
@@ -157,6 +167,11 @@ async function autoContributeToCatalog(client, companyId, data) {
     return null;
   }
 }
+
+ 
+
+ 
+
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Class
@@ -396,7 +411,6 @@ class Product {
     );
     return r.rowCount > 0;
   }
-
   // ═══════════════════════════════════════════════════════════════════════
   // إنشاء منتج (مع دعم الوحدات الفرعية وأعلام التتبع والتكلفة المعيارية)
   // ═══════════════════════════════════════════════════════════════════════
@@ -598,138 +612,165 @@ class Product {
   // ═══════════════════════════════════════════════════════════════════════
   // تعديل منتج
   // ═══════════════════════════════════════════════════════════════════════
-  static async update(companyId, id, payload) {
-    const existingRes = await pool.query(
-      `SELECT id, item_type, track_inventory, track_batches, track_expiry
-       FROM products WHERE id = $1 AND company_id = $2`,
-      [id, companyId]
-    );
-    if (!existingRes.rowCount) return null;
-    const existing = existingRes.rows[0];
+   static async update(companyId, id, payload) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
 
-    const allowed = [
-      'sku', 'barcode', 'name', 'unit', 'category',
-      'standard_cost', 'cost_price', 'selling_price', 'profit_margin',
-      'markup_percentage', 'pricing_policy',
-      'tax_rate_id', 'revenue_account_id', 'inventory_account_id', 'cogs_account_id',
-      'min_stock_level', 'is_active',
-    ];
-    const fields = [];
-    const params = [];
+      const existingRes = await client.query(
+        `SELECT id, item_type, track_inventory, track_batches, track_expiry, base_unit_id
+         FROM products WHERE id = $1 AND company_id = $2`,
+        [id, companyId]
+      );
+      if (!existingRes.rowCount) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      const existing = existingRes.rows[0];
 
-    for (const k of allowed) {
-      if (payload[k] !== undefined) {
-        if (k === 'markup_percentage' && payload[k] !== null) {
-          const m = Number(payload[k]);
-          if (!Number.isFinite(m) || m < 0 || m > 1000) {
-            throw new ApiError(400, 'markup_percentage must be between 0 and 1000');
+      const allowed = [
+        'sku', 'barcode', 'name', 'unit', 'category',
+        'standard_cost', 'cost_price', 'selling_price', 'profit_margin',
+        'markup_percentage', 'pricing_policy',
+        'tax_rate_id', 'revenue_account_id', 'inventory_account_id', 'cogs_account_id',
+        'min_stock_level', 'is_active',
+      ];
+      const fields = [];
+      const params = [];
+
+      for (const k of allowed) {
+        if (payload[k] !== undefined) {
+          if (k === 'markup_percentage' && payload[k] !== null) {
+            const m = Number(payload[k]);
+            if (!Number.isFinite(m) || m < 0 || m > 1000) {
+              throw new ApiError(400, 'markup_percentage must be between 0 and 1000');
+            }
+            params.push(m);
+          } else if (k === 'standard_cost' && payload[k] !== null) {
+            const sc = Number(payload[k]);
+            if (!Number.isFinite(sc) || sc < 0) {
+              throw new ApiError(400, 'standard_cost must be >= 0');
+            }
+            params.push(round2(sc));
+          } else if (k === 'pricing_policy') {
+            if (!['fixed', 'auto_markup'].includes(payload[k])) {
+              throw new ApiError(400, 'pricing_policy must be "fixed" or "auto_markup"');
+            }
+            params.push(payload[k]);
+          } else {
+            params.push(payload[k]);
           }
-          params.push(m);
-        } else if (k === 'standard_cost' && payload[k] !== null) {
-          const sc = Number(payload[k]);
-          if (!Number.isFinite(sc) || sc < 0) {
-            throw new ApiError(400, 'standard_cost must be >= 0');
+          fields.push(`${k} = $${params.length}`);
+        }
+      }
+
+      const hasTrackingChange = (
+        payload.item_type !== undefined ||
+        payload.track_inventory !== undefined ||
+        payload.track_batches !== undefined ||
+        payload.track_expiry !== undefined
+      );
+
+      if (hasTrackingChange) {
+        const tracking = resolveTrackingFlags(payload, existing);
+        params.push(tracking.item_type);
+        fields.push(`item_type = $${params.length}`);
+        params.push(tracking.track_inventory);
+        fields.push(`track_inventory = $${params.length}`);
+        params.push(tracking.track_batches);
+        fields.push(`track_batches = $${params.length}`);
+        params.push(tracking.track_expiry);
+        fields.push(`track_expiry = $${params.length}`);
+      }
+
+      if (payload.global_product_id !== undefined) {
+        if (payload.global_product_id) {
+          const gp = await client.query(
+            `SELECT id FROM global_products WHERE id = $1 AND status = 'active'`,
+            [payload.global_product_id]
+          );
+          if (!gp.rowCount) {
+            throw new ApiError(400, `Global product ${payload.global_product_id} not found or inactive`);
           }
-          params.push(round2(sc));
-        } else if (k === 'pricing_policy') {
-          if (!['fixed', 'auto_markup'].includes(payload[k])) {
-            throw new ApiError(400, 'pricing_policy must be "fixed" or "auto_markup"');
+        }
+        params.push(payload.global_product_id || null);
+        fields.push(`global_product_id = $${params.length}`);
+      }
+
+      if (payload.base_unit_id !== undefined) {
+        if (payload.base_unit_id) {
+          const u = await client.query(
+            `SELECT id FROM units WHERE id = $1 AND company_id = $2`,
+            [payload.base_unit_id, companyId]
+          );
+          if (!u.rowCount) {
+            throw new ApiError(400, `Base unit ${payload.base_unit_id} not found`);
           }
-          params.push(payload[k]);
-        } else {
-          params.push(payload[k]);
+
+          const stock = await client.query(
+            `SELECT COALESCE(SUM(quantity), 0)::numeric AS qty
+             FROM product_batches WHERE product_id = $1 AND company_id = $2`,
+            [id, companyId]
+          );
+          if (Number(stock.rows[0].qty) > 0) {
+            throw new ApiError(400, 'Cannot change base unit while product has stock');
+          }
         }
-        fields.push(`${k} = $${params.length}`);
+        params.push(payload.base_unit_id || null);
+        fields.push(`base_unit_id = $${params.length}`);
       }
-    }
 
-    const hasTrackingChange = (
-      payload.item_type !== undefined ||
-      payload.track_inventory !== undefined ||
-      payload.track_batches !== undefined ||
-      payload.track_expiry !== undefined
-    );
-
-    if (hasTrackingChange) {
-      const tracking = resolveTrackingFlags(payload, existing);
-      params.push(tracking.item_type);
-      fields.push(`item_type = $${params.length}`);
-      params.push(tracking.track_inventory);
-      fields.push(`track_inventory = $${params.length}`);
-      params.push(tracking.track_batches);
-      fields.push(`track_batches = $${params.length}`);
-      params.push(tracking.track_expiry);
-      fields.push(`track_expiry = $${params.length}`);
-    }
-
-    // global_product_id
-    if (payload.global_product_id !== undefined) {
-      if (payload.global_product_id) {
-        const gp = await pool.query(
-          `SELECT id FROM global_products WHERE id = $1 AND status = 'active'`,
-          [payload.global_product_id]
-        );
-        if (!gp.rowCount) {
-          throw new ApiError(400, `Global product ${payload.global_product_id} not found or inactive`);
-        }
+      if (!fields.length) {
+        await client.query('ROLLBACK');
+        return null;
       }
-      params.push(payload.global_product_id || null);
-      fields.push(`global_product_id = $${params.length}`);
-    }
 
-    // base_unit_id
-    if (payload.base_unit_id !== undefined) {
-      if (payload.base_unit_id) {
-        const u = await pool.query(
-          `SELECT id FROM units WHERE id = $1 AND company_id = $2`,
-          [payload.base_unit_id, companyId]
-        );
-        if (!u.rowCount) {
-          throw new ApiError(400, `Base unit ${payload.base_unit_id} not found`);
+      params.push(id, companyId);
+      const r = await client.query(
+        `UPDATE products SET ${fields.join(', ')}
+         WHERE id = $${params.length - 1} AND company_id = $${params.length}
+         RETURNING id, sku, name, unit, category,
+                   item_type, track_inventory, track_batches, track_expiry,
+                   standard_cost, cost_price, selling_price,
+                   profit_margin, markup_percentage, pricing_policy,
+                   is_active, base_unit_id, global_product_id`,
+        params
+      );
+      const updated = r.rows[0];
+      if (!updated) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+
+      if (payload.base_unit_id !== undefined) {
+        if (existing.base_unit_id) {
+          await client.query(
+            `DELETE FROM product_units WHERE product_id = $1 AND unit_id = $2`,
+            [id, existing.base_unit_id]
+          );
         }
-
-        const stock = await pool.query(
-          `SELECT COALESCE(SUM(quantity), 0)::numeric AS qty
-           FROM product_batches WHERE product_id = $1 AND company_id = $2`,
-          [id, companyId]
-        );
-        if (Number(stock.rows[0].qty) > 0) {
-          throw new ApiError(400, 'Cannot change base unit while product has stock');
+        if (updated.base_unit_id) {
+          await client.query(
+            `DELETE FROM product_units WHERE product_id = $1 AND unit_id = $2`,
+            [id, updated.base_unit_id]
+          );
+          await client.query(
+            `INSERT INTO product_units
+               (product_id, unit_id, conversion_factor, is_base_unit, sale_price, purchase_price)
+             VALUES ($1, $2, 1, TRUE, $3, $4)`,
+            [id, updated.base_unit_id, updated.selling_price || null, updated.cost_price || null]
+          );
         }
       }
-      params.push(payload.base_unit_id || null);
-      fields.push(`base_unit_id = $${params.length}`);
+
+      await client.query('COMMIT');
+      return updated;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
     }
-
-    if (!fields.length) return null;
-
-    params.push(id, companyId);
-    const r = await pool.query(
-      `UPDATE products SET ${fields.join(', ')}
-       WHERE id = $${params.length - 1} AND company_id = $${params.length}
-       RETURNING id, sku, name, unit, category,
-                 item_type, track_inventory, track_batches, track_expiry,
-                 standard_cost, cost_price, selling_price,
-                 profit_margin, markup_percentage, pricing_policy,
-                 is_active, base_unit_id, global_product_id`,
-      params
-    );
-    const updated = r.rows[0];
-    if (!updated) return null;
-
-    if (payload.base_unit_id !== undefined) {
-      await pool.query(`DELETE FROM product_units WHERE product_id = $1`, [id]);
-      if (updated.base_unit_id) {
-        await pool.query(
-          `INSERT INTO product_units
-             (product_id, unit_id, conversion_factor, is_base_unit, sale_price, purchase_price)
-           VALUES ($1, $2, 1, TRUE, $3, $4)`,
-          [id, updated.base_unit_id, updated.selling_price || null, updated.cost_price || null]
-        );
-      }
-    }
-
-    return updated;
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -827,7 +868,7 @@ class Product {
   // ═══════════════════════════════════════════════════════════════════════
   // مخزون كل المنتجات
   // ═══════════════════════════════════════════════════════════════════════
-  static async getAllStock(companyId) {
+   static async getAllStock(companyId) {
     const r = await pool.query(
       `SELECT
         p.id AS product_id,
@@ -850,77 +891,81 @@ class Product {
         COALESCE(p.selling_price, 0)::numeric AS selling_price,
         p.markup_percentage,
         p.pricing_policy,
-        COALESCE(SUM(b.quantity), 0)::numeric AS total_quantity,
-        COALESCE((
-          SELECT SUM(sr.quantity) FROM stock_reservations sr
-          WHERE sr.product_id = p.id AND sr.company_id = p.company_id
-            AND sr.status = 'active'
-            AND (sr.expires_at IS NULL OR sr.expires_at > NOW())
-        ), 0)::numeric AS reserved_quantity,
-        COALESCE(SUM(b.quantity), 0)::numeric - COALESCE((
-          SELECT SUM(sr.quantity) FROM stock_reservations sr
-          WHERE sr.product_id = p.id AND sr.company_id = p.company_id
-            AND sr.status = 'active'
-            AND (sr.expires_at IS NULL OR sr.expires_at > NOW())
-        ), 0)::numeric AS available_quantity,
-        COALESCE(
-          json_agg(
-            json_build_object(
-              'warehouse_id', b.warehouse_id,
-              'warehouse_name', w.name,
-              'warehouse_type', w.warehouse_type,
-              'batch_id', b.id,
-              'batch_number', b.batch_number,
-              'expiry_date', b.expiry_date,
-              'quantity', b.quantity,
-              'cost_price', b.cost_price,
-              'cost_price_base', b.cost_price_base
-            )
-            ORDER BY b.expiry_date ASC NULLS LAST
-          ) FILTER (WHERE b.id IS NOT NULL AND b.quantity > 0),
-          '[]'::json
-        ) AS batches,
-
-        -- وحدات المنتج
-        COALESCE(
-          (SELECT json_agg(
-                     json_build_object(
-                       'unit_id', pu.unit_id,
-                       'unit_name', u.name,
-                       'unit_code', u.code,
-                       'conversion_factor', pu.conversion_factor,
-                       'is_base_unit', pu.is_base_unit,
-                       'sale_price', pu.sale_price,
-                       'purchase_price', pu.purchase_price,
-                       'min_selling_price', pu.min_selling_price,
-                       'barcode', pu.barcode
-                     ) ORDER BY pu.is_base_unit DESC, u.name
-                   )
-           FROM product_units pu
-           JOIN units u ON u.id = pu.unit_id
-           WHERE pu.product_id = p.id),
-          '[]'::json
-        ) AS units
+        COALESCE(stock_agg.total_quantity, 0)::numeric AS total_quantity,
+        COALESCE(res_agg.reserved_quantity, 0)::numeric AS reserved_quantity,
+        (
+          COALESCE(stock_agg.total_quantity, 0)::numeric -
+          COALESCE(res_agg.reserved_quantity, 0)::numeric
+        ) AS available_quantity,
+        COALESCE(stock_agg.batches, '[]'::json) AS batches,
+        COALESCE(units_agg.units, '[]'::json) AS units
 
       FROM products p
       LEFT JOIN global_products gp ON gp.id = p.global_product_id
       LEFT JOIN units bu ON bu.id = p.base_unit_id
-      LEFT JOIN product_batches b
-        ON b.product_id = p.id AND b.company_id = p.company_id
-      LEFT JOIN warehouses w ON w.id = b.warehouse_id
+
+      LEFT JOIN LATERAL (
+        SELECT
+          COALESCE(SUM(b.quantity), 0)::numeric AS total_quantity,
+          COALESCE(
+            json_agg(
+              json_build_object(
+                'warehouse_id', b.warehouse_id,
+                'warehouse_name', w.name,
+                'warehouse_type', w.warehouse_type,
+                'batch_id', b.id,
+                'batch_number', b.batch_number,
+                'expiry_date', b.expiry_date,
+                'quantity', b.quantity,
+                'cost_price', b.cost_price,
+                'cost_price_base', b.cost_price_base
+              )
+              ORDER BY b.expiry_date ASC NULLS LAST
+            ) FILTER (WHERE b.id IS NOT NULL AND b.quantity > 0),
+            '[]'::json
+          ) AS batches
+        FROM product_batches b
+        JOIN warehouses w ON w.id = b.warehouse_id
+        WHERE b.product_id = p.id AND b.company_id = p.company_id
+      ) stock_agg ON TRUE
+
+      LEFT JOIN LATERAL (
+        SELECT COALESCE(SUM(sr.quantity), 0)::numeric AS reserved_quantity
+        FROM stock_reservations sr
+        WHERE sr.product_id = p.id
+          AND sr.company_id = p.company_id
+          AND sr.status = 'active'
+          AND (sr.expires_at IS NULL OR sr.expires_at > NOW())
+      ) res_agg ON TRUE
+
+      LEFT JOIN LATERAL (
+        SELECT COALESCE(
+          json_agg(
+            json_build_object(
+              'unit_id', pu.unit_id,
+              'unit_name', u.name,
+              'unit_code', u.code,
+              'conversion_factor', pu.conversion_factor,
+              'is_base_unit', pu.is_base_unit,
+              'sale_price', pu.sale_price,
+              'purchase_price', pu.purchase_price,
+              'min_selling_price', pu.min_selling_price,
+              'barcode', pu.barcode
+            ) ORDER BY pu.is_base_unit DESC, u.name
+          ),
+          '[]'::json
+        ) AS units
+        FROM product_units pu
+        JOIN units u ON u.id = pu.unit_id
+        WHERE pu.product_id = p.id
+      ) units_agg ON TRUE
+
       WHERE p.company_id = $1 AND p.is_active = TRUE
-      GROUP BY p.id, p.name, p.sku, p.item_type, p.track_inventory, p.track_batches,
-               p.track_expiry, p.standard_cost, p.cost_price, p.selling_price,
-               p.markup_percentage, p.pricing_policy,
-               p.base_unit_id, p.global_product_id,
-               gp.name, gp.product_type,
-               bu.code, bu.name
       ORDER BY p.name`,
       [companyId]
     );
     return r.rows;
   }
-
   // ═══════════════════════════════════════════════════════════════════════
   // ربط منتج موجود بمنتج عالمي
   // ═══════════════════════════════════════════════════════════════════════

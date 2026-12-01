@@ -81,7 +81,6 @@ const getBatches = asyncHandler(async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 const create = asyncHandler(async (req, res) => {
-  // SKU check (يبقى كما هو — قبل الـ transaction)
   if (req.body.sku && (await Product.existsBySku(req.user.company_id, req.body.sku))) {
     throw new ApiError(409, 'SKU already exists');
   }
@@ -92,9 +91,8 @@ const create = asyncHandler(async (req, res) => {
     const product = await Product.create(client, req.user.company_id, req.body);
     await client.query('COMMIT');
 
-    // رسالة إضافية إذا تمت المساهمة في الكتالوج
     const meta = {};
-    if (product.catalog_contributed) {
+    if (product?.catalog_contributed) {
       meta.message = 'تم اقتراح المنتج للكتالوج العالمي — بانتظار المراجعة';
       meta.catalog_status = 'pending_review';
     }
@@ -109,20 +107,22 @@ const create = asyncHandler(async (req, res) => {
 });
 
 const update = asyncHandler(async (req, res) => {
-  if (req.body.sku) {
-    const existing = await Product.findById(req.user.company_id, req.params.id);
-    if (!existing) throw new ApiError(404, 'Product not found');
-    if (
-      existing.sku !== req.body.sku &&
-      (await Product.existsBySku(req.user.company_id, req.body.sku))
-    ) {
+  const existing = await Product.findById(req.user.company_id, req.params.id);
+  if (!existing) throw new ApiError(404, 'Product not found');
+
+  if (req.body.sku && existing.sku !== req.body.sku) {
+    if (await Product.existsBySku(req.user.company_id, req.body.sku)) {
       throw new ApiError(409, 'SKU already exists');
     }
   }
+
   const updated = await Product.update(req.user.company_id, req.params.id, req.body);
   if (!updated) throw new ApiError(404, 'Product not found');
   res.json({ success: true, data: updated });
 });
+
+
+
 
 const remove = asyncHandler(async (req, res) => {
   const ok = await Product.delete(req.user.company_id, req.params.id);

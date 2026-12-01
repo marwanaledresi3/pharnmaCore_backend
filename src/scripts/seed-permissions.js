@@ -324,8 +324,11 @@ const PERMISSIONS = [
   // ═══════════════════════════════════════════════════════════
   // 34) Global Products (المنتجات العالمية) 🆕
   // ═══════════════════════════════════════════════════════════
-  { code: 'global_products.view',   name: 'عرض المنتجات العالمية', module: 'products' },
-  { code: 'global_products.verify', name: 'اعتماد منتج عالمي',      module: 'products' },
+  { code: 'global_products.manage',   name: 'إدارة المنتجات العالمية', module: 'products' },
+  { code: 'global_products.view',     name: 'عرض المنتجات العالمية', module: 'products' },
+  { code: 'global_products.create',   name: 'إنشاء منتج عالمي',      module: 'products' },
+  { code: 'global_products.update',   name: 'تعديل المنتجات العالمية', module: 'products' },
+  { code: 'global_products.verify',   name: 'اعتماد منتج عالمي',      module: 'products' },
 
   // ═══════════════════════════════════════════════════════════
   // 35) Audit Logs (سجل التدقيق) 🆕

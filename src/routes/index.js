@@ -9,6 +9,8 @@ const postsRoutes = require('./postsRoutes');
 const unitsRoutes = require('./unitsRoutes');  
 const custodyRoutes = require('./custodyRoutes');
 
+router.use('/tax-rates', require('./taxRateRoutes'));
+
 router.use('/onboarding', require('./onboardingRoutes'));
 router.use('/provisioning', require('./companyProvisioningRoutes'));
 
