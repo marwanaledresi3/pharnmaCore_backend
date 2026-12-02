@@ -85,6 +85,8 @@ const listRules = [
   query('supplier_company_id').optional().isUUID(),
   query('cash_register_id').optional({ nullable: true }).isUUID(),
   query('project_id').optional().isUUID(),
+  query('purchase_request_id').optional().isUUID(), 
+  query('rfq_id').optional().isUUID(),             
   query('date_from').optional().isISO8601(),
   query('date_to').optional().isISO8601(),
   query('payment_type').optional().isIn(PAYMENT_TYPES),
@@ -175,6 +177,17 @@ router.get(
   listRules,
   validate,
   ctrl.list
+);
+
+// ═══════════════════════════════════════════════════════════════════════════
+// GET /purchase-orders/by-pr/:prId — قائمة أوامر الشراء المرتبطة بطلب شراء
+// ═══════════════════════════════════════════════════════════════════════════
+router.get(
+  '/by-pr/:prId', 
+  authorize('purchase_orders.view'),
+  [param('prId').isUUID()], 
+  validate,
+   ctrl.listByPr
 );
 
 // ═══════════════════════════════════════════════════════════════════════════

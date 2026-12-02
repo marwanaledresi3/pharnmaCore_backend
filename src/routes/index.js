@@ -9,6 +9,8 @@ const postsRoutes = require('./postsRoutes');
 const unitsRoutes = require('./unitsRoutes');  
 const custodyRoutes = require('./custodyRoutes');
 
+router.use('/payment-allocations', require('./paymentAllocationRoutes'));
+router.use('/payment-groups', require('./paymentGroupRoutes'));
 router.use('/tax-rates', require('./taxRateRoutes'));
 
 router.use('/onboarding', require('./onboardingRoutes'));
@@ -98,6 +100,11 @@ router.use('/returns', require('./returnRoutes'));
 router.use('/pdf', require('./pdfRoutes'));
 router.use('/connections', connectionRoutes);
 router.use('/posts', postRoutes);
-router.use('/public', require('./publicRoutes'));   // ← تأكد أنها قبل أي middleware auth عام
+router.use('/public', require('./publicRoutes'));   
 router.use('/dashboard', require('./dashboardRoutes'));
+
+router.use('/purchase-requests', require('./purchaseRequestRoutes'));
+router.use('/rfqs',              require('./rfqRoutes'));
+router.use('/sales-quotations',  require('./salesQuotationRoutes'));
+
 module.exports = router;

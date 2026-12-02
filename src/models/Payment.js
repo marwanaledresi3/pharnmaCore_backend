@@ -5,7 +5,7 @@ const ApiError = require('../errors/ApiError');
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 const VALID_PAYMENT_TYPES = ['receive', 'pay', 'refund', 'credit_apply'];
-const VALID_METHODS = ['cash', 'bank', 'cheque'];
+const VALID_METHODS = ['cash', 'bank', 'cheque', 'card', 'wallet', 'credit_balance'];
 const VALID_STATUSES = ['draft', 'pending_approval', 'approved', 'confirmed', 'rejected', 'cancelled'];
 
 class Payment {
@@ -387,6 +387,9 @@ class Payment {
          p.bank_account_id, ba.bank_name, ba.account_name AS bank_account_name,
          p.cash_register_shift_id, crs.shift_number,
          p.journal_entry_id, p.bank_transaction_id,
+         p.allocated_amount,
+          ROUND(p.amount - p.allocated_amount, 2) AS unallocated_amount,
+         p.payment_group_id,
          cu.code AS currency_code, cu.symbol AS currency_symbol,
          u.name AS created_by_name
        FROM payments p

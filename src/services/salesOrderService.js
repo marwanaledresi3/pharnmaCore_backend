@@ -135,12 +135,13 @@ const create = async (companyId, userId, payload) => {
       `INSERT INTO sales_orders
          (company_id, order_number, customer_id, project_id, order_date, currency_id, exchange_rate,
           subtotal, tax_total, total, status, created_by, warehouse_id, cash_register_id,
-          payment_type, payment_method, payment_terms_days, paid_amount, discount_rate)
+          payment_type, payment_method, payment_terms_days, paid_amount, discount_rate,
+      quotation_id)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'draft', $11, $12, $13,
-               $14, $15, $16, $17, $18)
+               $14, $15, $16, $17, $18, $19)
        RETURNING id, order_number, project_id, status, subtotal, tax_total, total,
                  warehouse_id, cash_register_id,
-                 payment_type, payment_method, payment_terms_days, paid_amount, discount_rate`,
+                 payment_type, payment_method, payment_terms_days, paid_amount, discount_rate, quotation_id`,
       [
         companyId, number, payload.customer_id, orderProjectId,
         payload.order_date || new Date().toISOString().slice(0, 10),
@@ -148,6 +149,7 @@ const create = async (companyId, userId, payload) => {
         totals.subtotal, totals.tax_total, totals.total, userId,
         orderWarehouseId, orderCashRegisterId,
         paymentType, paymentMethod, paymentTermsDays, paidAmount, invoiceDiscountRate,
+        payload.quotation_id || null
       ]
     );
     const order = orderRes.rows[0];

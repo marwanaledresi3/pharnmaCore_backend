@@ -552,40 +552,72 @@ class Invoice {
   // ✅ يقفل الصف + هامش 0.01
   // ⚠️ يفترض أن payments.amount بنفس عملة invoices.total
   // ═══════════════════════════════════════════════════════════════
-  static async updatePaidAmount(client, invoiceId, companyId = null) {
-    const lockParams = companyId ? [invoiceId, companyId] : [invoiceId];
-    const lockWhere = companyId ? 'WHERE id = $1 AND company_id = $2' : 'WHERE id = $1';
+static async updatePaidAmount(client, invoiceId, companyId = null) {
+  const lockParams = companyId ? [invoiceId, companyId] : [invoiceId];
+  const lockWhere = companyId ? 'WHERE id = $1 AND company_id = $2' : 'WHERE id = $1';
 
-    const lock = await client.query(
-      `SELECT id, company_id FROM invoices ${lockWhere} FOR UPDATE`,
-      lockParams
-    );
-    if (!lock.rowCount) return null;
-    const effectiveCompanyId = companyId || lock.rows[0].company_id;
+  const lock = await client.query(
+    `SELECT id, company_id FROM invoices ${lockWhere} FOR UPDATE`,
+    lockParams
+  );
+  if (!lock.rowCount) return null;
+  const effectiveCompanyId = companyId || lock.rows[0].company_id;
 
-    const r = await client.query(
-      `UPDATE invoices SET
-         paid_amount = COALESCE((
-           SELECT SUM(amount) FROM payments
-           WHERE invoice_id = $1 AND company_id = $2 AND status = 'confirmed'
-         ), 0),
-         status = CASE
-           WHEN COALESCE((
-             SELECT SUM(amount) FROM payments
-             WHERE invoice_id = $1 AND company_id = $2 AND status = 'confirmed'
-           ), 0) >= total - 0.01 THEN 'paid'
-           WHEN COALESCE((
-             SELECT SUM(amount) FROM payments
-             WHERE invoice_id = $1 AND company_id = $2 AND status = 'confirmed'
-           ), 0) > 0 THEN 'partial'
-           ELSE 'unpaid'
-         END
-       WHERE id = $1 AND company_id = $2
-       RETURNING id, paid_amount, status`,
-      [invoiceId, effectiveCompanyId]
-    );
-    return r.rows[0];
-  }
+  const r = await client.query(
+    `UPDATE invoices SET
+       paid_amount = COALESCE((
+         -- توزيعات نشطة من payment_allocations
+         SELECT SUM(pa.invoice_amount)
+           FROM payment_allocations pa
+           JOIN payments p ON p.id = pa.payment_id
+          WHERE pa.invoice_id = $1
+            AND pa.company_id = $2
+            AND pa.status = 'active'
+            AND p.status = 'confirmed'
+       ), 0)
+       + COALESCE((
+         -- سندات مباشرة (legacy) بدون توزيعات
+         SELECT SUM(p.amount)
+           FROM payments p
+          WHERE p.invoice_id = $1
+            AND p.company_id = $2
+            AND p.status = 'confirmed'
+            AND NOT EXISTS (
+              SELECT 1 FROM payment_allocations pa
+               WHERE pa.payment_id = p.id AND pa.status = 'active'
+            )
+       ), 0),
+       status = CASE
+         WHEN COALESCE((
+           SELECT SUM(pa.invoice_amount) FROM payment_allocations pa
+             JOIN payments p ON p.id = pa.payment_id
+            WHERE pa.invoice_id = $1 AND pa.company_id = $2
+              AND pa.status = 'active' AND p.status = 'confirmed'
+         ), 0) + COALESCE((
+           SELECT SUM(p.amount) FROM payments p
+            WHERE p.invoice_id = $1 AND p.company_id = $2
+              AND p.status = 'confirmed'
+              AND NOT EXISTS (SELECT 1 FROM payment_allocations pa WHERE pa.payment_id = p.id AND pa.status = 'active')
+         ), 0) >= total - 0.01 THEN 'paid'
+         WHEN COALESCE((
+           SELECT SUM(pa.invoice_amount) FROM payment_allocations pa
+             JOIN payments p ON p.id = pa.payment_id
+            WHERE pa.invoice_id = $1 AND pa.company_id = $2
+              AND pa.status = 'active' AND p.status = 'confirmed'
+         ), 0) + COALESCE((
+           SELECT SUM(p.amount) FROM payments p
+            WHERE p.invoice_id = $1 AND p.company_id = $2
+              AND p.status = 'confirmed'
+              AND NOT EXISTS (SELECT 1 FROM payment_allocations pa WHERE pa.payment_id = p.id AND pa.status = 'active')
+         ), 0) > 0 THEN 'partial'
+         ELSE 'unpaid'
+       END
+     WHERE id = $1 AND company_id = $2
+     RETURNING id, paid_amount, status`,
+    [invoiceId, effectiveCompanyId]
+  );
+  return r.rows[0];
+}
 
   // ═══════════════════════════════════════════════════════════════
   // CANCEL

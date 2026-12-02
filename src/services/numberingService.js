@@ -66,6 +66,9 @@ bom:               'numbering_bom_prefix',
   project_mat_issue: 'numbering_project_mat_issue_prefix',
   service_contract: 'numbering_service_contract_prefix',
   work_order:       'numbering_work_order_prefix',
+  purchase_request: 'numbering_purchase_request_prefix',  
+  rfq:              'numbering_rfq_prefix',              
+  sales_quotation:  'numbering_sales_quotation_prefix', 
 };
 
 class NumberingService {

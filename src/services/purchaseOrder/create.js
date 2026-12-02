@@ -107,18 +107,19 @@ const create = async (companyId, userId, payload) => {
          company_id, supplier_id, supplier_company_id, project_id, cash_register_id, order_number, order_date,
          currency_id, exchange_rate, subtotal, discount_rate, discount_amount, tax_total, total,
          status, created_by, payment_type, payment_method, payment_terms_days, due_date,
-         paid_amount, paid_at, supplier_invoice_number, supplier_invoice_date)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+         paid_amount, paid_at, supplier_invoice_number, supplier_invoice_date,
+         purchase_request_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
        RETURNING id, company_id, supplier_id, supplier_company_id, project_id, cash_register_id, order_number, order_date,
                  currency_id, exchange_rate, subtotal, discount_rate, discount_amount, tax_total, total,
                  status, payment_type, payment_method, payment_terms_days, due_date,
-                 paid_amount, paid_at, supplier_invoice_number, supplier_invoice_date`,
+                 paid_amount, paid_at, supplier_invoice_number, supplier_invoice_date, purchase_request_id`,
       [companyId, payload.supplier_id, supplierCompanyId, projectId, resolvedCashRegisterId, orderNumber, orderDate,
        payload.currency_id, exchangeRate, totals.subtotal, invoiceDiscountRate, totals.discount_amount,
        totals.tax_total, totals.total, initialStatus, userId,
        paymentComputed.payment_type, paymentComputed.payment_method, paymentComputed.payment_terms_days,
        paymentComputed.due_date, paymentComputed.paid_amount, paymentComputed.paid_at,
-       payload.supplier_invoice_number || null, payload.supplier_invoice_date || null]
+       payload.supplier_invoice_number || null, payload.supplier_invoice_date || null, payload.purchase_request_id || null]
     );
 
     const order = orderResult.rows[0];

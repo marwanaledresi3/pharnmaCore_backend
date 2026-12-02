@@ -7,7 +7,7 @@ const { body, param, query } = require('express-validator');
 
 router.use(authenticate, requireCompany);
 
-const PAYMENT_METHODS = ['cash', 'bank', 'cheque'];
+const PAYMENT_METHODS = ['cash', 'bank', 'cheque', 'card', 'wallet', 'credit_balance'];
 const PAYMENT_STATUSES = ['draft', 'pending_approval', 'approved', 'confirmed', 'rejected', 'cancelled'];
 
 router.get(

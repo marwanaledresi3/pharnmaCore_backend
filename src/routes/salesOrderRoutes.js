@@ -19,6 +19,7 @@ const listRules = [
   query('project_id').optional().isUUID(),
   query('warehouse_id').optional().isUUID(),
   query('cash_register_id').optional().isUUID(),
+  query('quotation_id').optional().isUUID(), 
   query('date_from').optional().isISO8601(),
   query('date_to').optional().isISO8601(),
   query('search').optional().isString().trim().isLength({ max: 200 }),

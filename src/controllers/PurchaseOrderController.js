@@ -8,6 +8,14 @@ const list = asyncHandler(async (req, res) => {
   res.json({ success: true, data: await PurchaseOrder.list(req.user.company_id, req.query) });
 });
 
+const listByPr = asyncHandler(async (req, res) => {
+  const data = await PurchaseOrder.list(req.user.company_id, {
+    ...req.query,
+    purchase_request_id: req.params.prId,
+  });
+  res.json({ success: true, data });
+});
+
 const getOne = asyncHandler(async (req, res) => {
   const order = await PurchaseOrder.findById(req.user.company_id, req.params.id);
   if (!order) throw new ApiError(404, 'Purchase order not found');
@@ -140,6 +148,7 @@ const confirmByToken = asyncHandler(async (req, res) => {
 
 module.exports = {
   list,
+  listByPr,
   getOne,
   create,
   confirm,

@@ -25,6 +25,8 @@ class PurchaseOrder {
     supplier_company_id,
     project_id,
     cash_register_id,
+     purchase_request_id,    
+  rfq_id, 
     date_from,
     date_to,
     payment_type,
@@ -56,6 +58,14 @@ class PurchaseOrder {
     if (cash_register_id) {
       params.push(cash_register_id);
       conds.push(`po.cash_register_id = $${params.length}`);
+    }
+    if (purchase_request_id) {
+      params.push(purchase_request_id);
+      conds.push(`po.purchase_request_id = $${params.length}`);
+    }
+    if (rfq_id) {
+      params.push(rfq_id);
+      conds.push(`po.rfq_id = $${params.length}`);
     }
     if (date_from) {
       params.push(date_from);
@@ -162,6 +172,12 @@ class PurchaseOrder {
          po.created_at,
          po.updated_at,
 
+         po.purchase_request_id,
+         pr.request_number AS purchase_request_number,
+         po.rfq_id,
+         r.rfq_number      AS rfq_number,
+         po.rfq_quote_id,
+
          -- مؤشر التأخر
          CASE
            WHEN po.due_date IS NOT NULL
@@ -179,6 +195,8 @@ class PurchaseOrder {
        LEFT JOIN currencies cu ON cu.id = po.currency_id
        LEFT JOIN cash_registers cr ON cr.id = po.cash_register_id
        LEFT JOIN users u ON u.id = po.created_by
+       LEFT JOIN purchase_requests pr ON pr.id = po.purchase_request_id AND pr.company_id = po.company_id
+       LEFT JOIN rfqs r ON r.id = po.rfq_id AND r.company_id = po.company_id
        WHERE ${conds.join(' AND ')}
        ORDER BY po.order_date DESC, po.created_at DESC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -221,7 +239,11 @@ class PurchaseOrder {
               cr.name AS cash_register_name,
               cr.code AS cash_register_code,
               u.name AS created_by_name,
-              bc.name AS buyer_company_name
+              bc.name AS buyer_company_name,
+              pr.request_number       AS purchase_request_number,
+              r.rfq_number            AS rfq_number,
+              rq.supplier_quote_ref   AS rfq_quote_ref,
+              rq.supplier_id          AS rfq_quote_supplier_id
        FROM purchase_orders po
        JOIN suppliers s ON s.id = po.supplier_id
        JOIN currencies cu ON cu.id = po.currency_id
@@ -230,6 +252,9 @@ class PurchaseOrder {
        LEFT JOIN projects p ON p.id = po.project_id AND p.company_id = po.company_id
        LEFT JOIN cash_registers cr ON cr.id = po.cash_register_id
        LEFT JOIN users u ON u.id = po.created_by
+       LEFT JOIN purchase_requests pr ON pr.id = po.purchase_request_id AND pr.company_id = po.company_id
+       LEFT JOIN rfqs r ON r.id = po.rfq_id AND r.company_id = po.company_id
+       LEFT JOIN rfq_quotes rq ON rq.id = po.rfq_quote_id AND rq.company_id = po.company_id
        WHERE po.id = $1
          AND (po.company_id = $2 OR po.supplier_company_id = $2)`,
       [id, companyId]
@@ -247,6 +272,28 @@ class PurchaseOrder {
       [id]
     );
     order.items = items.rows;
+    // ── دعم traceability (2026-12-02) ──
+    if (order.purchase_request_id) {
+      const prRes = await pool.query(
+        `SELECT id, request_number, request_date, required_date, status,
+                purpose, priority, estimated_total
+          FROM purchase_requests
+          WHERE id = $1 AND company_id = $2`,
+        [order.purchase_request_id, order.company_id]
+      );
+      order.purchase_request = prRes.rows[0] || null;
+    }
+    if (order.rfq_id) {
+      const rfqRes = await pool.query(
+        `SELECT id, rfq_number, rfq_date, status, title, submission_deadline, awarded_quote_id
+          FROM rfqs
+          WHERE id = $1 AND company_id = $2`,
+        [order.rfq_id, order.company_id]
+      );
+      order.rfq = rfqRes.rows[0] || null;
+    }
+
+    
     return order;
   }
 

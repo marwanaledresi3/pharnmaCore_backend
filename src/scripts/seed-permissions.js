@@ -362,8 +362,8 @@ const PERMISSIONS = [
   // ═══════════════════════════════════════════════════════════
   { code: 'cost_centers.view',     name: 'عرض مراكز التكلفة',             module: 'cost_centers' },
   { code: 'cost_centers.manage',   name: 'إدارة مراكز التكلفة',           module: 'cost_centers' },
-  { code: 'modules.view',          name: 'عرض الوحدات والأنشطة',          module: 'admin' },
-  { code: 'modules.manage',        name: 'تفعيل وتعطيل الوحدات والأنشطة', module: 'admin' },
+  { code: 'modules.view',          name: 'عرض الوحدات والأنشطة',          module: 'Owner' },
+  { code: 'modules.manage',        name: 'تفعيل وتعطيل الوحدات والأنشطة', module: 'Owner' },
   { code: 'fiscal_periods.view',   name: 'عرض السنوات والفترات المالية',   module: 'accounting' },
   { code: 'fiscal_periods.manage', name: 'فتح وإقفال الفترات المالية',     module: 'accounting' },
 
@@ -436,6 +436,37 @@ const PERMISSIONS = [
   { code: 'reports.manufacturing.view', name: 'عرض تقارير تكاليف وانحرافات التصنيع',   module: 'manufacturing' },
   { code: 'reports.projects.view',      name: 'عرض تقارير ربحية المشاريع والميزانية',  module: 'projects_contracting' },
   { code: 'reports.services.view',      name: 'عرض تقارير ربحية عقود الخدمات',        module: 'services' },
+
+  // Purchase Requests
+{ code: 'purchase_requests.view',    name: 'عرض طلبات الشراء',    module: 'purchase_requests' },
+{ code: 'purchase_requests.create',  name: 'إنشاء طلب شراء',      module: 'purchase_requests' },
+{ code: 'purchase_requests.update',  name: 'تعديل طلب شراء',      module: 'purchase_requests' },
+{ code: 'purchase_requests.submit',  name: 'إرسال طلب شراء للاعتماد', module: 'purchase_requests' },
+{ code: 'purchase_requests.approve', name: 'اعتماد طلب شراء',     module: 'purchase_requests' },
+{ code: 'purchase_requests.reject',  name: 'رفض طلب شراء',        module: 'purchase_requests' },
+{ code: 'purchase_requests.cancel',  name: 'إلغاء طلب شراء',      module: 'purchase_requests' },
+{ code: 'purchase_requests.convert_to_rfq', name: 'تحويل طلب شراء إلى RFQ', module: 'purchase_requests' },
+
+// RFQs
+{ code: 'rfqs.view',    name: 'عرض طلبات عروض الأسعار', module: 'rfqs' },
+{ code: 'rfqs.create',  name: 'إنشاء RFQ',              module: 'rfqs' },
+{ code: 'rfqs.update',  name: 'تعديل RFQ',              module: 'rfqs' },
+{ code: 'rfqs.send',    name: 'إرسال RFQ للموردين',     module: 'rfqs' },
+{ code: 'rfqs.quote.manage', name: 'إدارة عروض الموردين', module: 'rfqs' },
+{ code: 'rfqs.evaluate', name: 'تقييم العروض',          module: 'rfqs' },
+{ code: 'rfqs.award',   name: 'ترسية RFQ وتحويل لأمر شراء', module: 'rfqs' },
+{ code: 'rfqs.cancel',  name: 'إلغاء RFQ',              module: 'rfqs' },
+
+// Sales Quotations
+{ code: 'sales_quotations.view',    name: 'عرض عروض أسعار العملاء', module: 'sales_quotations' },
+{ code: 'sales_quotations.create',  name: 'إنشاء عرض سعر',          module: 'sales_quotations' },
+{ code: 'sales_quotations.update',  name: 'تعديل عرض سعر',          module: 'sales_quotations' },
+{ code: 'sales_quotations.submit',  name: 'إرسال عرض سعر للاعتماد', module: 'sales_quotations' },
+{ code: 'sales_quotations.approve', name: 'اعتماد عرض سعر',         module: 'sales_quotations' },
+{ code: 'sales_quotations.send',    name: 'إرسال عرض السعر للعميل', module: 'sales_quotations' },
+{ code: 'sales_quotations.accept',  name: 'تسجيل قبول العميل',      module: 'sales_quotations' },
+{ code: 'sales_quotations.convert_to_so', name: 'تحويل لعرض سعر إلى أمر بيع', module: 'sales_quotations' },
+{ code: 'sales_quotations.cancel',  name: 'إلغاء عرض سعر',          module: 'sales_quotations' },
   
   ...require('../data/hrPermissions'),
   ...require('../data/fixedAssetsPermissions'),

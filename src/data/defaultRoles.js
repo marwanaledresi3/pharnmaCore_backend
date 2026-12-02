@@ -68,6 +68,16 @@ module.exports = [
       'sales_orders.view', 'sales_orders.create', 'sales_orders.update', 'sales_orders.confirm', 'sales_orders.cancel',
       'delivery_notes.view', 'delivery_notes.create', 'delivery_notes.dispatch', 'delivery_notes.deliver', 'delivery_notes.invoice', 'delivery_notes.cancel',
       'purchase_orders.view', 'purchase_orders.create', 'purchase_orders.update', 'purchase_orders.approve', 'purchase_orders.reject', 'purchase_orders.confirm', 'purchase_orders.cancel',
+
+      'purchase_requests.view', 'purchase_requests.create', 'purchase_requests.update',
+      'purchase_requests.submit', 'purchase_requests.approve', 'purchase_requests.reject',
+      'purchase_requests.cancel', 'purchase_requests.convert_to_rfq',
+      'rfqs.view', 'rfqs.create', 'rfqs.update', 'rfqs.send',
+      'rfqs.quote.manage', 'rfqs.evaluate', 'rfqs.award', 'rfqs.cancel',
+
+      'sales_quotations.view', 'sales_quotations.create', 'sales_quotations.update',
+      'sales_quotations.submit', 'sales_quotations.approve', 'sales_quotations.send',
+      'sales_quotations.accept', 'sales_quotations.convert_to_so', 'sales_quotations.cancel',
       'goods_receipts.view', 'goods_receipts.create', 'goods_receipts.confirm', 'goods_receipts.cancel',
       'invoices.view', 'invoices.create', 'invoices.update', 'invoices.cancel',
       'returns.view', 'returns.create', 'returns.confirm', 'returns.cancel',
@@ -184,6 +194,9 @@ module.exports = [
       'bank_reconciliation.create', 'bank_reconciliation.confirm',
       'financial_reports.view',
       'approvals.view', 'approvals.request', 'approvals.decide', 'approvals.delegate',
+
+      // عرض فقط للتقارير
+      'purchase_re quests.view', 'rfqs.view', 'sales_quotations.view', 
     ],
   },
 
@@ -270,6 +283,11 @@ module.exports = [
       'posts.view',
       'notifications.view', 'notifications.mark',
       'approvals.view', 'approvals.request',
+
+      // عروض أسعار العملاء
+      'sales_quotations.view', 'sales_quotations.create', 'sales_quotations.update',
+      'sales_quotations.submit', 'sales_quotations.send', 'sales_quotations.accept',
+      'sales_quotations.convert_to_so', 'sales_quotations.cancel',
     ],
   },
 
@@ -299,6 +317,14 @@ module.exports = [
       'posts.view',
       'notifications.view', 'notifications.mark',
       'approvals.view', 'approvals.request',
+      // طلبات الشراء الداخلية
+      'purchase_requests.view', 'purchase_requests.create', 'purchase_requests.update',
+      'purchase_requests.submit', 'purchase_requests.approve', 'purchase_requests.reject',
+      'purchase_requests.cancel', 'purchase_requests.convert_to_rfq',
+
+      // RFQ
+      'rfqs.view', 'rfqs.create', 'rfqs.update', 'rfqs.send',
+      'rfqs.quote.manage', 'rfqs.evaluate', 'rfqs.award', 'rfqs.cancel',
     ],
   },
 
@@ -327,6 +353,8 @@ module.exports = [
       'fixed_assets.view', 'fixed_assets.transfer',
       'asset_maintenance.view', 'asset_maintenance.create',
       'approvals.view', 'approvals.request',
+      // عرض RFQ لإعداد المخزون
+      'rfqs.view', 'purchase_requests.view',
     ],
   },
 

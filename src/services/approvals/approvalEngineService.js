@@ -36,6 +36,8 @@ const ENTITY_SYNC_TABLES = new Set([
   'progress_claims',
   'subcontractor_contracts',
   'subcontractor_bills',
+  'purchase_requests',
+'sales_quotations',
 ]);
 
 const TABLES_WITH_STATUS_SYNC = new Set([
@@ -61,6 +63,8 @@ const TABLES_WITH_STATUS_SYNC = new Set([
   'progress_claims',
   'subcontractor_contracts',
   'subcontractor_bills',
+  'purchase_requests',
+'sales_quotations',
 ]);
 
 const TABLES_WITH_APPROVAL_COLUMNS = new Set([
@@ -74,6 +78,7 @@ const TABLES_WITH_APPROVAL_COLUMNS = new Set([
   'service_contracts',
   'projects',
   'project_variation_orders',
+  'purchase_requests',
 ]);
 
 async function syncEntityDocument(client, companyId, entityTable, entityId, {
@@ -117,6 +122,31 @@ async function syncEntityDocument(client, companyId, entityTable, entityId, {
       `UPDATE leave_requests SET status = 'rejected', rejection_reason = $1
        WHERE id = $2 AND company_id = $3`,
       [comment, entityId, companyId]
+    );
+    return;
+  }
+
+  // ── دورة مستندات المبيعات والمشتريات (2026-12-02) ──
+  // عند الرفض: احفظ السبب
+  if (targetStatus === 'rejected' && ['purchase_requests', 'sales_quotations'].includes(entityTable)) {
+    await client.query(
+      `UPDATE ${entityTable}
+          SET status = 'rejected',
+              rejected_reason = $1
+        WHERE id = $2 AND company_id = $3`,
+      [comment, entityId, companyId]
+    );
+    return;
+  }
+
+  // عند الإعادة للتعديل: امسح سبب الرفض القديم
+  if (targetStatus === 'returned_for_edit' && ['purchase_requests', 'sales_quotations'].includes(entityTable)) {
+    await client.query(
+      `UPDATE ${entityTable}
+          SET status = 'returned_for_edit',
+              rejected_reason = NULL
+        WHERE id = $1 AND company_id = $2`,
+      [entityId, companyId]
     );
     return;
   }

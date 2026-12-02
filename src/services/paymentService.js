@@ -1027,6 +1027,19 @@ const cancel = async (companyId, userId, id, reason = null) => {
             created_by: userId,
             posted_by: userId,
           });
+          // عكس جميع التوزيعات النشطة لهذا السند
+          const allocations = await client.query(
+            `SELECT id FROM payment_allocations
+              WHERE payment_id = $1 AND company_id = $2 AND status = 'active'`,
+            [id, companyId]
+          );
+
+          for (const alloc of allocations.rows) {
+            await client.query(
+              `SELECT public.fn_reverse_payment_allocation($1, $2, $3)`,
+              [alloc.id, userId, `إلغاء السند ${payment.voucher_number}`]
+            );
+          }
           await client.query(
             `UPDATE bank_account_transactions SET movement_stage = 'reversed', cancelled_by = $1, cancelled_at = NOW() WHERE id = $2`,
             [userId, btx.id]
@@ -1055,8 +1068,19 @@ const cancel = async (companyId, userId, id, reason = null) => {
       [userId, reason, id, companyId]
     );
 
+   
+    // استخدم:
+    const affectedInvoices = await client.query(
+      `SELECT DISTINCT invoice_id FROM payment_allocations
+        WHERE payment_id = $1 AND company_id = $2 AND status = 'reversed'
+        AND invoice_id IS NOT NULL`,
+      [id, companyId]
+    );
+    for (const inv of affectedInvoices.rows) {
+      await Invoice.updatePaidAmount(client, inv.invoice_id, companyId);
+    }
     if (payment.invoice_id) {
-      await Invoice.updatePaidAmount(client, payment.invoice_id);
+      await Invoice.updatePaidAmount(client, payment.invoice_id, companyId);
     }
 
     const full = await Payment.findById(client, companyId, id);

@@ -21,6 +21,7 @@ class SalesOrder {
     project_id,
     warehouse_id,
     cash_register_id,
+     quotation_id, 
     date_from,
     date_to,
     search,
@@ -71,6 +72,10 @@ class SalesOrder {
         OR pr.project_number ILIKE $${p}
       )`);
     }
+    if (quotation_id) {
+      params.push(quotation_id);
+      conds.push(`so.quotation_id = $${params.length}`);
+    }
     if (has_journal_entry === true) {
       conds.push(`so.journal_entry_id IS NOT NULL`);
     } else if (has_journal_entry === false) {
@@ -115,6 +120,9 @@ class SalesOrder {
          cr.code AS cash_register_code,
 
          so.journal_entry_id,
+         so.quotation_id,
+         sq.quotation_number AS sales_quotation_number,
+         sq.revision_no      AS sales_quotation_revision,
 
          so.created_by,
          u.name AS created_by_name,
@@ -133,6 +141,7 @@ class SalesOrder {
        LEFT JOIN warehouses w ON w.id = so.warehouse_id
        LEFT JOIN cash_registers cr ON cr.id = so.cash_register_id
        LEFT JOIN users u ON u.id = so.created_by
+       LEFT JOIN sales_quotations sq ON sq.id = so.quotation_id AND sq.company_id = so.company_id 
        WHERE ${conds.join(' AND ')}
        ORDER BY so.order_date DESC, so.created_at DESC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -177,7 +186,9 @@ class SalesOrder {
          w.name      AS warehouse_name,
          w.code      AS warehouse_code,
          cr.name     AS cash_register_name,
-         cr.code     AS cash_register_code
+         cr.code     AS cash_register_code,
+         sq.quotation_number AS sales_quotation_number,  
+         sq.revision_no      AS sales_quotation_revision
        FROM sales_orders so
        JOIN customers c ON c.id = so.customer_id
        JOIN currencies cu ON cu.id = so.currency_id
@@ -185,11 +196,22 @@ class SalesOrder {
        LEFT JOIN warehouses w ON w.id = so.warehouse_id
        LEFT JOIN cash_registers cr ON cr.id = so.cash_register_id
        LEFT JOIN users u ON u.id = so.created_by
+       LEFT JOIN sales_quotations sq ON sq.id = so.quotation_id AND sq.company_id = so.company_id 
        WHERE so.id = $1 AND so.company_id = $2`,
       [id, companyId]
     );
     const order = head.rows[0];
     if (!order) return null;
+    if (order.quotation_id) {
+      const q = await pool.query(
+        `SELECT id, quotation_number, revision_no, quotation_date, valid_until, status,
+                subtotal, discount_rate, discount_amount, tax_total, total
+          FROM sales_quotations
+          WHERE id = $1 AND company_id = $2`,
+        [order.quotation_id, companyId]
+      );
+      order.sales_quotation = q.rows[0] || null;
+    }
 
     const items = await pool.query(
       `SELECT
