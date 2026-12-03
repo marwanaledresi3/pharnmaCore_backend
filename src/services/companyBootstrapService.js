@@ -300,6 +300,10 @@ const STEP_HANDLERS = {
   industry_and_modules:  stepIndustryAndModules,
   fiscal_year:           stepFiscalYear,
   assign_owner:          stepAssignOwner,
+   crm_stages: stepCrmStages,
+  crm_settings: stepCrmSettings,
+  budgeting_settings: stepBudgetingSettings,
+  pos_settings: stepPosSettings,
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -347,6 +351,141 @@ const bootstrap = async (client, companyId, options = {}) => {
   };
 };
 
+// ═══════════════════════════════════════════════════════════════
+// CRM Stages
+// ═══════════════════════════════════════════════════════════════
+const stepCrmStages = async (client, companyId) => {
+  const stages = [
+    { name: 'تأهيل أولي',   order: 1, probability: 10,  color: '#94a3b8' },
+    { name: 'احتياج مؤكد',  order: 2, probability: 25,  color: '#3b82f6' },
+    { name: 'عرض سعر مرسل', order: 3, probability: 50,  color: '#f59e0b' },
+    { name: 'تفاوض',        order: 4, probability: 70,  color: '#8b5cf6' },
+    { name: 'قرار نهائي',   order: 5, probability: 90,  color: '#10b981' },
+    { name: 'تم الفوز',     order: 6, probability: 100, color: '#22c55e', is_won: true },
+    { name: 'تم الخسارة',   order: 7, probability: 0,   color: '#ef4444', is_lost: true },
+  ];
+
+  for (const stage of stages) {
+    await client.query(
+      `INSERT INTO opportunity_stages (
+         company_id, stage_name, stage_order, probability_percentage,
+         is_won_stage, is_lost_stage, color, is_active
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, true)
+       ON CONFLICT (company_id, stage_order) DO NOTHING`,
+      [
+        companyId,
+        stage.name,
+        stage.order,
+        stage.probability,
+        stage.is_won || false,
+        stage.is_lost || false,
+        stage.color,
+      ]
+    );
+  }
+
+  return { created: true };
+};
+
+// ═══════════════════════════════════════════════════════════════
+// CRM Settings
+// ═══════════════════════════════════════════════════════════════
+const stepCrmSettings = async (client, companyId) => {
+  const settings = [
+    ['crm_enabled', false],
+    ['crm_default_lead_source', 'website'],
+    ['crm_lead_auto_assignment', true],
+    ['crm_lead_score_enabled', true],
+    ['crm_lead_score_hot_threshold', 80],
+    ['crm_lead_score_warm_threshold', 50],
+    ['crm_lead_score_cold_threshold', 20],
+    ['crm_opportunity_auto_close_days', 90],
+    ['crm_activity_reminder_enabled', true],
+    ['crm_activity_reminder_minutes_before', 30],
+    ['crm_follow_up_default_days', 7],
+    ['crm_convert_lead_auto_create_customer', true],
+    ['crm_duplicate_detection_enabled', true],
+    ['crm_numbering_lead_prefix', 'LD-'],
+    ['crm_numbering_opportunity_prefix', 'OPP-'],
+    ['crm_lost_reason_required', true],
+  ];
+
+  for (const [key, value] of settings) {
+    await client.query(
+      `INSERT INTO settings (company_id, key, value)
+       VALUES ($1, $2, $3::jsonb)
+       ON CONFLICT (company_id, key) DO NOTHING`,
+      [companyId, key, JSON.stringify(value)]
+    );
+  }
+
+  return { created: true };
+};
+
+// ═══════════════════════════════════════════════════════════════
+// Budgeting Settings
+// ═══════════════════════════════════════════════════════════════
+const stepBudgetingSettings = async (client, companyId) => {
+  const settings = [
+    ['budgeting_enabled', false],
+    ['budgeting_fiscal_year_required', true],
+    ['budgeting_default_period_type', 'annual'],
+    ['budgeting_distribution_method', 'equal'],
+    ['budgeting_allow_negative_variance', false],
+    ['budgeting_variance_alert_threshold', 90],
+    ['budgeting_variance_block_threshold', 100],
+    ['budgeting_require_approval', true],
+    ['budgeting_copy_from_previous', true],
+    ['budgeting_numbering_prefix', 'BDG-'],
+  ];
+
+  for (const [key, value] of settings) {
+    await client.query(
+      `INSERT INTO settings (company_id, key, value)
+       VALUES ($1, $2, $3::jsonb)
+       ON CONFLICT (company_id, key) DO NOTHING`,
+      [companyId, key, JSON.stringify(value)]
+    );
+  }
+
+  return { created: true };
+};
+
+// ═══════════════════════════════════════════════════════════════
+// POS Settings
+// ═══════════════════════════════════════════════════════════════
+const stepPosSettings = async (client, companyId) => {
+  const settings = [
+    ['pos_enabled', false],
+    ['pos_require_shift', true],
+    ['pos_allowed_payment_methods', ['cash', 'card', 'wallet']],
+    ['pos_default_payment_method', 'cash'],
+    ['pos_allow_mixed_payment', true],
+    ['pos_print_receipt_auto', true],
+    ['pos_allow_returns', true],
+    ['pos_return_within_days', 14],
+    ['pos_max_discount_rate', 20],
+    ['pos_discount_require_approval_above', 10],
+    ['pos_numbering_prefix', 'POS-'],
+    ['pos_session_numbering_prefix', 'SES-'],
+    ['pos_barcode_search_enabled', true],
+    ['pos_promotions_enabled', true],
+    ['pos_drawer_variance_tolerance', 5],
+  ];
+
+  for (const [key, value] of settings) {
+    await client.query(
+      `INSERT INTO settings (company_id, key, value)
+       VALUES ($1, $2, $3::jsonb)
+       ON CONFLICT (company_id, key) DO NOTHING`,
+      [companyId, key, JSON.stringify(value)]
+    );
+  }
+
+  return { created: true };
+};
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Exports
 // ═══════════════════════════════════════════════════════════════════════════
@@ -367,5 +506,6 @@ module.exports = {
     stepIndustryAndModules,
     stepFiscalYear,
     stepAssignOwner,
+    stepCrmStages,
   },
 };

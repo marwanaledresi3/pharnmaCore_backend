@@ -9,6 +9,7 @@ const postsRoutes = require('./postsRoutes');
 const unitsRoutes = require('./unitsRoutes');  
 const custodyRoutes = require('./custodyRoutes');
 
+
 router.use('/payment-allocations', require('./paymentAllocationRoutes'));
 router.use('/payment-groups', require('./paymentGroupRoutes'));
 router.use('/tax-rates', require('./taxRateRoutes'));
@@ -107,4 +108,7 @@ router.use('/purchase-requests', require('./purchaseRequestRoutes'));
 router.use('/rfqs',              require('./rfqRoutes'));
 router.use('/sales-quotations',  require('./salesQuotationRoutes'));
 
+router.use('/crm', require('./crmRoutes'));
+router.use('/budgets', require('./budgetRoutes'));
+router.use('/pos', require('./posRoutes'));
 module.exports = router;

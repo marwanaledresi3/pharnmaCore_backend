@@ -19,7 +19,7 @@
 
 require('dotenv').config();
 const { pool } = require('../config/pool');
-
+const budgetPosCrmPermissions = require('../data/budgetPosCrmPermissions');
 // ═══════════════════════════════════════════════════════════════
 // CLI Args
 // ═══════════════════════════════════════════════════════════════
@@ -473,6 +473,7 @@ const PERMISSIONS = [
   ...require('../data/custodyPermissions'),
    ...require('../data/treasuryPermissions'),
    ...require('../data/approvalPermissions'),
+   ...budgetPosCrmPermissions,
 ];
   
 
