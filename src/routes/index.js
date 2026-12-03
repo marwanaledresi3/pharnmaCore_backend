@@ -111,4 +111,6 @@ router.use('/sales-quotations',  require('./salesQuotationRoutes'));
 router.use('/crm', require('./crmRoutes'));
 router.use('/budgets', require('./budgetRoutes'));
 router.use('/pos', require('./posRoutes'));
+
+router.use('/pharma', require('./pharmaRoutes'));
 module.exports = router;

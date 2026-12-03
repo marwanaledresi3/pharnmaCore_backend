@@ -6,6 +6,7 @@ const PosTransaction = require('../../models/PosTransaction');
 const NumberingService = require('../numberingService');
 const { setTenantContext, round2 } = require('../treasury/treasuryHelper');
 const P = require('./helpers/posting');
+const pharmaSafety = require('../pharma/pharmaSafetyService');
 
 const SINGLE_METHODS = ['cash', 'card', 'wallet', 'credit'];
 
@@ -181,7 +182,7 @@ async function getTransactionById(companyId, id) {
   return tx;
 }
 
-async function createTransaction(companyId, userId, payload) {
+async function createTransaction(companyId, userId, payload, canOverridePharma = false) {
   return runInTx(companyId, userId, async (client) => {
     await ensurePos(client, companyId);
 
@@ -350,6 +351,18 @@ async function createTransaction(companyId, userId, payload) {
     const total = round2(items.reduce((s, i) => s + i.line_total, 0));
     if (total <= 0) throw new ApiError(400, 'إجمالي المعاملة يجب أن يكون أكبر من صفر');
 
+    const pharma = await pharmaSafety.checkForTransaction(client, companyId, userId, {
+      productIds: items.map(i => i.product_id),
+      items: items.map(i => ({ product_id: i.product_id, quantity: i.base_quantity })),
+      customerId,
+      prescriptionId: payload.prescription_id || null,
+      patient: payload.patient || {},
+      sourceType: 'pos_transaction',
+      referenceId: null,
+      override: payload.pharma_override || null,
+      canOverride: canOverridePharma,
+    });
+
     const paid = method === 'credit' ? 0 : round2(payload.paid_amount ?? total);
     if (method !== 'credit' && paid + 0.005 < total) {
       throw new ApiError(400, 'المبلغ المدفوع أقل من الإجمالي — البيع الآجل استخدم payment_method=credit');
@@ -503,9 +516,10 @@ async function createTransaction(companyId, userId, payload) {
     await client.query(
       `UPDATE pos_transactions
           SET status='completed', journal_entry_id=$3, cogs_journal_entry_id=$4,
-              invoice_id=$5, payment_id=$6, total_cost=$7, updated_at=now()
+              invoice_id=$5, payment_id=$6, total_cost=$7, pharma_check_id=$8,
+              updated_at=now()
         WHERE id=$1 AND company_id=$2`,
-      [tx.id, companyId, jeId, cogsJeId, invoiceId, paymentId, totalCost]
+      [tx.id, companyId, jeId, cogsJeId, invoiceId, paymentId, totalCost, pharma.check_id || null]
     );
 
     await client.query(

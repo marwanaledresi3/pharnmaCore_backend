@@ -467,6 +467,12 @@ const PERMISSIONS = [
 { code: 'sales_quotations.accept',  name: 'تسجيل قبول العميل',      module: 'sales_quotations' },
 { code: 'sales_quotations.convert_to_so', name: 'تحويل لعرض سعر إلى أمر بيع', module: 'sales_quotations' },
 { code: 'sales_quotations.cancel',  name: 'إلغاء عرض سعر',          module: 'sales_quotations' },
+
+// Pharmacy safe dispensing
+{ code: 'pharma.patient.view',       name: 'عرض ملف المريض الصيدلاني', module: 'pharma_safety' },
+{ code: 'pharma.patient.manage',     name: 'إدارة ملف المريض الصيدلاني', module: 'pharma_safety' },
+{ code: 'pharma.prescriptions.view', name: 'عرض الوصفات الطبية', module: 'pharma_safety' },
+{ code: 'pharma.prescriptions.manage', name: 'إدارة الوصفات الطبية', module: 'pharma_safety' },
   
   ...require('../data/hrPermissions'),
   ...require('../data/fixedAssetsPermissions'),

@@ -38,7 +38,9 @@ const createTransaction = asyncHandler(async (req, res) => {
   const data = await service.createTransaction(
     req.user.company_id,
     req.user.id,
-    req.body
+    req.body,
+    (req.user.roles || []).includes('Owner') ||
+      (req.user.permissions || []).includes('pharma.override_interaction')
   );
   res.status(201).json({ success: true, data });
 });

@@ -360,4 +360,5 @@ const SETTINGS_SCHEMA = {
   pos_block_expired_sale:                { type: 'boolean' },
   pos_allow_price_override:              { type: 'boolean' },
   pos_require_customer_on_credit:        { type: 'boolean' },
+  pharma_enforce_prescription:           { type: 'boolean' },
 };

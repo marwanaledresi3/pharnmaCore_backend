@@ -227,6 +227,7 @@ module.exports = [
     { key: 'alerts_budget_warning_percent',             value: 85 },
     { key: 'alerts_contract_expiry_days',               value: 30 },
     { key: 'alerts_billing_due_days_ahead',             value: 7 },
+    { key: 'pharma_enforce_prescription',             value: false },
 
       ...require('./defaultSettings-hr'),
       ...require('./defaultSettings-fa'),
