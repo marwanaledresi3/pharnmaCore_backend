@@ -6,7 +6,7 @@ const { authenticate, requireCompany, authorize } = require('../middlewares/auth
 const { requireModule } = require('../middlewares/moduleMiddleware');
 const validate = require('../middlewares/validateMiddleware');
 
-router.use(authenticate, requireCompany, requireModule('purchasing'));
+router.use(authenticate, requireCompany, requireModule('purchases'));
 
 const LIST_STATUSES = [
   'draft', 'pending_approval', 'approved', 'returned_for_edit', 'rejected',

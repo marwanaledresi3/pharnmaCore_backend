@@ -59,3 +59,6 @@ pdfService1.js
 pdfService2.js
 
 src/migrations/multiInvoice_allocations_split_payments_FIXED_v2.sql
+src/migrations/Qwen_sql_20261204_up2b28tzi.sql
+
+BRANCH_ISOLATION_BACKEND.md
