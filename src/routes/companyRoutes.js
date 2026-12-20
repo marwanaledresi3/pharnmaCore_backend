@@ -496,6 +496,55 @@ router.post(
   ctrl.createExternalUser
 );
 
+
+/* ═══════════════════════════════════════════════════════════════
+ * DELETE /companies/current
+ * ═══════════════════════════════════════════════════════════════ */
+/**
+ * @swagger
+ * /companies/current:
+ *   delete:
+ *     summary: حذف حساب الشركة نهائياً (للمالك فقط)
+ *     description: |
+ *       يحذف الشركة وجميع بياناتها ومستخدميها بشكل نهائي بعد التحقق من:
+ *       - أن المستخدم يحمل دور `Owner`.
+ *       - مطابقة `confirm_name` لاسم الشركة الحالي.
+ *       - صحة `password` الخاصة بالمالك.
+ *     tags: [Companies]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [password, confirm_name]
+ *             properties:
+ *               confirm_name:
+ *                 type: string
+ *                 description: اسم الشركة للتأكيد
+ *               password:
+ *                 type: string
+ *                 description: كلمة مرور المالك
+ *     responses:
+ *       200:
+ *         description: تم حذف حساب الشركة نهائياً
+ *       400:
+ *         description: اسم الشركة غير مطابق أو كلمة المرور مفقودة
+ *       403:
+ *         description: ليس Owner أو كلمة المرور غير صحيحة
+ */
+router.delete(
+  '/current',
+  authorize('companies.update'),
+  [
+    body('confirm_name').trim().notEmpty(),
+    body('password').isString().notEmpty(),
+  ],
+  validate,
+  ctrl.deleteCurrent
+);
 /* ═══════════════════════════════════════════════════════════════
  * GET /companies/currency-change-check
  * ═══════════════════════════════════════════════════════════════ */

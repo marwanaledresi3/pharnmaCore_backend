@@ -32,6 +32,7 @@ const createRules = [
   body('customer_id').isUUID(),
   body('currency_id').isUUID(),
   body('project_id').optional({ nullable: true }).isUUID(),
+  body('default_cost_center_id').optional({ nullable: true }).isUUID(),
   body('warehouse_id').optional({ nullable: true }).isUUID(),
   body('cash_register_id').optional({ nullable: true }).isUUID(),
   body('order_date').optional().isISO8601(),
@@ -191,6 +192,10 @@ router.get(
  *                 type: string
  *                 format: uuid
  *               project_id:
+ *                 type: string
+ *                 format: uuid
+ *                 nullable: true
+ *               default_cost_center_id:
  *                 type: string
  *                 format: uuid
  *                 nullable: true

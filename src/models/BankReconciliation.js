@@ -4,6 +4,16 @@ const {
   round2,
   paginate,
 } = require('../services/treasury/treasuryHelper');
+const ApiError = require('../errors/ApiError');
+
+function toFiniteNumber(val, fallback = 0) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n)) {
+    throw new ApiError(400, 'قيمة رقمية غير صالحة في التسوية البنكية');
+  }
+  return n;
+}
 
 class BankReconciliation {
   static async list(companyId, filters = {}) {
@@ -36,10 +46,10 @@ class BankReconciliation {
            uc.name AS created_by_name,
            ua.name AS approved_by_name
          FROM bank_reconciliations r
-         JOIN bank_accounts ba ON ba.id = r.bank_account_id
+         JOIN bank_accounts ba ON ba.id = r.bank_account_id AND ba.company_id = r.company_id
          JOIN currencies c ON c.id = ba.currency_id
-         LEFT JOIN users uc ON uc.id = r.created_by
-         LEFT JOIN users ua ON ua.id = r.approved_by
+         LEFT JOIN users uc ON uc.id = r.created_by AND uc.company_id = r.company_id
+         LEFT JOIN users ua ON ua.id = r.approved_by AND ua.company_id = r.company_id
          WHERE ${where}
          ORDER BY r.period_to DESC, r.created_at DESC
          LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -69,7 +79,7 @@ class BankReconciliation {
            ba.account_number AS bank_account_number,
            c.code AS currency_code
          FROM bank_reconciliations r
-         JOIN bank_accounts ba ON ba.id = r.bank_account_id
+         JOIN bank_accounts ba ON ba.id = r.bank_account_id AND ba.company_id = r.company_id
          JOIN currencies c ON c.id = ba.currency_id
          WHERE r.id = $1 AND r.company_id = $2`,
         [id, companyId]
@@ -90,8 +100,10 @@ class BankReconciliation {
            bat.amount AS book_amount,
            bat.description AS book_description
          FROM bank_reconciliation_items bri
-         LEFT JOIN bank_statement_lines bsl ON bsl.id = bri.statement_line_id
-         LEFT JOIN bank_account_transactions bat ON bat.id = bri.bank_transaction_id
+         LEFT JOIN bank_statement_lines bsl
+           ON bsl.id = bri.statement_line_id AND bsl.company_id = bri.company_id
+         LEFT JOIN bank_account_transactions bat
+           ON bat.id = bri.bank_transaction_id AND bat.company_id = bri.company_id
          WHERE bri.reconciliation_id = $1 AND bri.company_id = $2
          ORDER BY bri.created_at ASC`,
         [id, companyId]
@@ -104,6 +116,15 @@ class BankReconciliation {
   }
 
   static async create(client, companyId, data) {
+    const stmtOpen = toFiniteNumber(data.statement_opening_balance, 0);
+    const stmtClose = toFiniteNumber(data.statement_closing_balance);
+    const bookOpen = toFiniteNumber(data.book_opening_balance, 0);
+    const bookClose = toFiniteNumber(data.book_closing_balance);
+    const diff =
+      data.unreconciled_difference !== undefined && data.unreconciled_difference !== null
+        ? toFiniteNumber(data.unreconciled_difference)
+        : stmtClose - bookClose;
+
     const r = await client.query(
       `INSERT INTO bank_reconciliations (
          company_id, reconciliation_number, bank_account_id, statement_import_id,
@@ -120,11 +141,11 @@ class BankReconciliation {
         data.statement_import_id || null,
         data.period_from,
         data.period_to,
-        round2(data.statement_opening_balance || 0),
-        round2(data.statement_closing_balance),
-        round2(data.book_opening_balance || 0),
-        round2(data.book_closing_balance),
-        round2(data.unreconciled_difference ?? (data.statement_closing_balance - data.book_closing_balance)),
+        round2(stmtOpen),
+        round2(stmtClose),
+        round2(bookOpen),
+        round2(bookClose),
+        round2(diff),
         data.notes || null,
         data.created_by || null,
       ]
@@ -133,6 +154,9 @@ class BankReconciliation {
   }
 
   static async addItem(client, companyId, data) {
+    const matchedAmount = toFiniteNumber(data.matched_amount);
+    const differenceAmount = toFiniteNumber(data.difference_amount, 0);
+
     const r = await client.query(
       `INSERT INTO bank_reconciliation_items (
          company_id, reconciliation_id, statement_line_id, bank_transaction_id,
@@ -145,10 +169,10 @@ class BankReconciliation {
         data.reconciliation_id,
         data.statement_line_id || null,
         data.bank_transaction_id || null,
-        round2(data.matched_amount),
+        round2(matchedAmount),
         data.match_type || 'exact',
         data.match_status || 'matched',
-        round2(data.difference_amount || 0),
+        round2(differenceAmount),
         data.notes || null,
         data.created_by || null,
       ]

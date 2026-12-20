@@ -1,151 +1,154 @@
-// services/return/helpers/accounts.js
+// services/purchaseOrder/helpers/accounts.js
 const ApiError = require('../../../errors/ApiError');
+const CashRegister = require('../../../models/CashRegister');
+const BankAccount = require('../../../models/BankAccount');
+const CashRegisterShift = require('../../../models/CashRegisterShift');
+const { resolveAccount, resolveAccountsByRoles } = require('../../accountResolver');
 
-/**
- * أكواد الحسابات الافتراضية — يجب أن تطابق ما يُنشئه fn_setup_new_company.
- *
- * البنية:
- *   111  = النقدية بالصندوق والبنوك (أب — ليس postable)
- *   1111 = الصندوق (postable)
- *   1112 = البنك (postable)
- *   112  = ذمم عملاء (postable)
- *   113  = مخزون (postable)
- *   114  = ضريبة مدخلات (postable)
- *   211  = ذمم موردين (postable)
- *   213  = ضريبة مخرجات (postable)
- *   411  = إيرادات مبيعات (postable)
- *   511  = تكلفة مبيعات (postable)
- */
-const CODES = {
-  cash_box:   '1111',
-  bank:       '1112',
-  receivable: '112',
-  inventory:  '113',
-  vat_input:  '114',
-  payable:    '211',
-  vat_output: '213',
-  revenue:    '411',
-  cogs:       '511',
-};
+const CASH_METHODS = new Set(['cash', 'petty_cash']);
 
-/* ============================================================
- * 1) حسابات مرتجع البيع (Sales Return)
- *
- * - Dr revenue    (411) — عكس الإيراد
- * - Dr vat_output (213) — عكس ضريبة المخرجات
- *   Cr receivable (112) — تخفيض ذمم العميل
- * - Dr inventory  (113) — إرجاع المخزون
- *   Cr cogs       (511) — عكس تكلفة المبيعات
- * ============================================================ */
-async function getSalesReturnAccounts(client, companyId) {
-  return getAccountsByCodes(client, companyId, {
-    revenue:    CODES.revenue,     // 411
-    vat_output: CODES.vat_output,  // 213
-    receivable: CODES.receivable,  // 112
-    inventory:  CODES.inventory,   // 113
-    cogs:       CODES.cogs,        // 511
-  });
+async function getBuyerAccounts(client, companyId) {
+  return resolveAccountsByRoles(client, companyId, [
+    'INVENTORY',
+    'ACCOUNTS_PAYABLE',
+    'VAT_INPUT',
+  ]);
 }
 
-/* ============================================================
- * 2) حسابات مرتجع الشراء (Purchase Return)
- *
- * - Dr payable    (211) — تخفيض ذمم المورد
- *   Cr inventory  (113) — إخراج مخزون
- *   Cr vat_input  (114) — عكس ضريبة المدخلات
- * ============================================================ */
-async function getPurchaseReturnAccounts(client, companyId) {
-  return getAccountsByCodes(client, companyId, {
-    payable:   CODES.payable,    // 211
-    inventory: CODES.inventory,  // 113
-    vat_input: CODES.vat_input,  // 114
-  });
+async function getSupplierAccounts(client, companyId) {
+  return resolveAccountsByRoles(client, companyId, [
+    'ACCOUNTS_RECEIVABLE',
+    'SALES_REVENUE',
+    'VAT_OUTPUT',
+    'COGS',
+    'INVENTORY',
+  ]);
 }
 
-/* ============================================================
- * 3) حسابات افتراضية (كل ما قد يلزم)
- *
- * تُستخدم في confirm/index.js — buildJournalLines
- * تُرجع كل الحسابات الممكنة (بيع + شراء) — يُستخدم منها ما يلزم.
- * ============================================================ */
-async function getDefaultAccounts(client, companyId) {
-  return getAccountsByCodes(client, companyId, {
-    // مرتجع بيع
-    revenue:    CODES.revenue,
-    vat_output: CODES.vat_output,
-    receivable: CODES.receivable,
-    inventory:  CODES.inventory,
-    cogs:       CODES.cogs,
-    // مرتجع شراء
-    payable:    CODES.payable,
-    vat_input:  CODES.vat_input,
-  });
-}
-
-/* ============================================================
- * 4) حساب النقدية/البنك حسب طريقة الدفع
- *
- * (اختياري — لمرتجعات نقدية)
- * - cash / other / undefined → 1111 (الصندوق)
- * - bank / cheque / card / wallet → 1112 (البنك)
- * ============================================================ */
-async function getCashAccount(client, companyId, method = 'cash') {
+async function getCashAccount(
+  client,
+  companyId,
+  method = 'cash',
+  cashRegisterId = null,
+  branchId = null,
+  {
+    bankAccountId = null,
+    direction = 'out',
+    amount = 0,
+    amountBase = 0,
+    requireBankAccount = false,
+  } = {}
+) {
   const m = String(method || 'cash').toLowerCase();
-  const useBank = ['bank', 'cheque', 'card', 'wallet'].includes(m);
-  const code = useBank ? CODES.bank : CODES.cash_box;
+  const useBank = !CASH_METHODS.has(m);
 
-  const r = await client.query(
-    `SELECT id FROM chart_of_accounts
-     WHERE company_id = $1 AND code = $2 AND is_active = TRUE
-     LIMIT 1`,
-    [companyId, code]
-  );
+  if (useBank) {
+    let targetBankId = bankAccountId || null;
 
-  if (!r.rowCount) {
-    throw new ApiError(
-      500,
-      `Cash/Bank account ${code} (${useBank ? 'bank' : 'cash'}) not found for company ${companyId}. ` +
-      `Please ensure the company setup has created the default chart of accounts.`
-    );
-  }
-  return r.rows[0].id;
-}
+    if (!targetBankId) {
+      const defBank = await client.query(
+        `SELECT id FROM bank_accounts
+         WHERE company_id = $1 AND is_active = TRUE
+         ORDER BY is_default DESC, created_at ASC
+         LIMIT 1`,
+        [companyId]
+      );
+      if (defBank.rowCount) targetBankId = defBank.rows[0].id;
+    }
 
-/* ============================================================
- * 5) مساعد: جلب الحسابات من أكواد
- * ============================================================ */
-async function getAccountsByCodes(client, companyId, codes) {
-  const r = await client.query(
-    `SELECT code, id FROM chart_of_accounts
-     WHERE company_id = $1
-       AND code = ANY($2::text[])
-       AND is_active = TRUE`,
-    [companyId, Object.values(codes)]
-  );
-
-  const map = {};
-  for (const row of r.rows) {
-    const key = Object.keys(codes).find((k) => codes[k] === row.code);
-    if (key) map[key] = row.id;
-  }
-
-  for (const [key, code] of Object.entries(codes)) {
-    if (!map[key]) {
+    if (!targetBankId && requireBankAccount) {
       throw new ApiError(
-        500,
-        `Required account ${code} (${key}) not found or inactive for company ${companyId}. ` +
-        `Please ensure the company setup has created the default chart of accounts.`
+        400,
+        'لا يمكن تسجيل حركة بنكية لعدم وجود حساب بنكي نشط؛ أضف حساباً بنكياً ثم أعد المحاولة'
       );
     }
+
+    if (targetBankId) {
+      const { account: bankAcc, currentBalance } = await BankAccount.lockAndGetBalance(
+        client,
+        companyId,
+        targetBankId
+      );
+
+      if (!bankAcc || bankAcc.is_active === false) {
+        throw new ApiError(400, 'الحساب البنكي المحدد غير موجود أو غير نشط');
+      }
+      if (!bankAcc.account_id) {
+        throw new ApiError(400, `الحساب البنكي "${bankAcc.account_name}" غير مرتبط بحساب أستاذ`);
+      }
+
+      const requiredAmount = amountBase > 0 ? amountBase : amount;
+      if (direction === 'out' && requiredAmount > 0 && currentBalance < requiredAmount - 0.01) {
+        throw new ApiError(
+          400,
+          `الرصيد البنكي غير كافٍ في "${bankAcc.account_name}" (المتاح: ${currentBalance}, المطلوب: ${requiredAmount})`
+        );
+      }
+
+      return {
+        accountId: bankAcc.account_id,
+        cashRegisterId: null,
+        bankAccountId: bankAcc.id,
+        shiftId: null,
+        label: `${bankAcc.bank_name} - ${bankAcc.account_name}`,
+      };
+    }
+
+    const bankGlId = await resolveAccount(client, companyId, 'BANK_DEFAULT');
+    if (!bankGlId) {
+      throw new ApiError(400, 'حساب البنك الافتراضي (BANK_DEFAULT) غير مضبوط');
+    }
+
+    return {
+      accountId: bankGlId,
+      cashRegisterId: null,
+      bankAccountId: null,
+      shiftId: null,
+      label: 'البنك',
+    };
   }
-  return map;
+
+  const resolved = await CashRegister.resolveAccount(client, companyId, {
+    cash_register_id: cashRegisterId,
+    branch_id: branchId,
+  });
+
+  const { register, currentBalance } = await CashRegister.lockAndGetBalance(
+    client,
+    companyId,
+    resolved.id
+  );
+
+  if (!register || register.is_active === false) {
+    throw new ApiError(400, 'الصندوق النقدي المحدد غير موجود أو غير نشط');
+  }
+  if (!register.account_id) {
+    throw new ApiError(400, `الصندوق النقدي "${register.name}" غير مرتبط بحساب أستاذ`);
+  }
+
+  if (direction === 'out' && amountBase > 0 && currentBalance < amountBase - 0.01) {
+    throw new ApiError(
+      400,
+      `رصيد الصندوق "${register.name}" غير كافٍ (المتاح: ${currentBalance}, المطلوب: ${amountBase})`
+    );
+  }
+
+  const openShift = await CashRegisterShift.findOpenByRegister(client, companyId, register.id);
+  if (register.require_shift && !openShift) {
+    throw new ApiError(400, `يجب فتح وردية على الصندوق "${register.name}" قبل إتمام الدفع النقدي`);
+  }
+
+  return {
+    accountId: register.account_id,
+    cashRegisterId: register.id,
+    bankAccountId: null,
+    shiftId: openShift?.id || null,
+    label: register.name,
+  };
 }
 
 module.exports = {
-  CODES,
-  getSalesReturnAccounts,
-  getPurchaseReturnAccounts,
-  getDefaultAccounts,
+  getBuyerAccounts,
+  getSupplierAccounts,
   getCashAccount,
-  getAccountsByCodes,
 };

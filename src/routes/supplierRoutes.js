@@ -16,7 +16,9 @@ router.get('/:id', authorize('suppliers.view'), [param('id').isUUID()], validate
 
 router.post('/', authorize('suppliers.create'),
   [body('name').trim().notEmpty().isLength({ max: 200 }),
-   body('email').optional({ nullable: true }).isEmail()],
+   body('email').optional({ nullable: true }).isEmail(),
+   body('connected_company_id').optional({ nullable: true }).isUUID(),
+   body('source_company_id').optional({ nullable: true }).isUUID()],
   validate, ctrl.create);
 
 router.patch('/:id', authorize('suppliers.update'),
@@ -30,6 +32,8 @@ router.patch('/:id', authorize('suppliers.update'),
     body('is_active').optional().isBoolean(),
     body('account_id').optional({ nullable: true }).isUUID(),
     body('user_id').optional({ nullable: true }).isUUID(),
+    body('connected_company_id').optional({ nullable: true }).isUUID(),
+    body('source_company_id').optional({ nullable: true }).isUUID(),
   ],
   validate, ctrl.update);
 router.delete('/:id', authorize('suppliers.delete'), [param('id').isUUID()], validate, ctrl.remove);

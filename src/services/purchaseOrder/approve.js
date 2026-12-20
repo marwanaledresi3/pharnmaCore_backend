@@ -27,6 +27,27 @@ async function approve(companyId, userId, orderId, opts = {}) {
     if (!order) throw new ApiError(404, 'Incoming purchase order not found');
     if (order.status !== 'pending_approval') throw new ApiError(400, 'Only pending orders can be approved');
 
+    const bankMethods = ['bank', 'cheque', 'card', 'wallet'];
+    const hasImmediateBankPayment =
+      ['cash', 'partial'].includes(String(order.payment_type || '').toLowerCase()) &&
+      bankMethods.includes(String(order.payment_method || '').toLowerCase());
+    if (hasImmediateBankPayment) {
+      const bankAccount = await client.query(
+        `SELECT id
+         FROM bank_accounts
+         WHERE company_id = $1 AND is_active = TRUE
+         ORDER BY is_default DESC, created_at ASC
+         LIMIT 1`,
+        [companyId]
+      );
+      if (!bankAccount.rowCount) {
+        throw new ApiError(
+          400,
+          'يجب إضافة حساب بنكي نشط لشركتكم قبل اعتماد طلب الشراء ذي الدفع البنكي'
+        );
+      }
+    }
+
     const invoiceDiscountRate = Number(order.discount_rate || 0);
     if (!Number.isFinite(invoiceDiscountRate) || invoiceDiscountRate < 0 || invoiceDiscountRate > 100) {
       throw new ApiError(500, 'Invalid order.discount_rate');

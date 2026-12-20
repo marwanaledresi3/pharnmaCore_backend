@@ -11,25 +11,29 @@ async function lockReturn(client, companyId, returnId) {
 
   const ret = r.rows[0];
   if (!ret) throw new ApiError(404, 'Return not found');
-  if (ret.status !== 'draft') {
-    throw new ApiError(400, 'Only draft returns can be confirmed');
+
+  const confirmable = ['draft', 'approved'];
+  if (!confirmable.includes(ret.status)) {
+    if (['pending_approval', 'returned_for_edit'].includes(ret.status)) {
+      throw new ApiError(400, 'المرتجع بانتظار الاعتماد في مركز الموافقات');
+    }
+    throw new ApiError(400, `لا يمكن تأكيد مرتجع في حالة "${ret.status}"`);
   }
 
-  if (['pending_approval', 'returned_for_edit'].includes(ret.status)) {
-    throw new ApiError(400, 'المرتجع بانتظار الاعتماد في مركز الموافقات');
-  }
-  if (!['draft', 'approved'].includes(ret.status)) {
-    throw new ApiError(400, 'Only draft or approved returns can be confirmed');
-  }
-
-  // البنود + conversion_factor (مضمّن)
   const itemsRes = await client.query(
     `SELECT ri.*, p.name AS product_name
      FROM return_items ri
-     JOIN products p ON p.id = ri.product_id
+     LEFT JOIN products p ON p.id = ri.product_id
      WHERE ri.return_id = $1`,
     [returnId]
   );
+
+  if (!itemsRes.rowCount) {
+    throw new ApiError(400, `المرتجع ${ret.return_number || returnId} لا يحتوي على بنود`);
+  }
+  if (itemsRes.rows.some((it) => !it.product_name)) {
+    throw new ApiError(400, 'بعض المنتجات في المرتجع غير موجودة');
+  }
 
   return { ret, items: itemsRes.rows };
 }

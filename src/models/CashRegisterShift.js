@@ -4,6 +4,7 @@ const {
   round2,
   paginate,
 } = require('../services/treasury/treasuryHelper');
+const ApiError = require('../errors/ApiError');
 
 class CashRegisterShift {
   static async list(companyId, filters = {}) {
@@ -49,11 +50,11 @@ class CashRegisterShift {
            uc.name AS closed_by_name,
            ur.name AS reviewed_by_name
          FROM cash_register_shifts s
-         JOIN cash_registers cr ON cr.id = s.cash_register_id
+         JOIN cash_registers cr ON cr.id = s.cash_register_id AND cr.company_id = s.company_id
          JOIN currencies c ON c.id = cr.currency_id
-         LEFT JOIN users uo ON uo.id = s.opened_by
-         LEFT JOIN users uc ON uc.id = s.closed_by
-         LEFT JOIN users ur ON ur.id = s.reviewed_by
+         LEFT JOIN users uo ON uo.id = s.opened_by AND uo.company_id = s.company_id
+         LEFT JOIN users uc ON uc.id = s.closed_by AND uc.company_id = s.company_id
+         LEFT JOIN users ur ON ur.id = s.reviewed_by AND ur.company_id = s.company_id
          WHERE ${where}
          ORDER BY s.opened_at DESC
          LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -88,11 +89,11 @@ class CashRegisterShift {
            uc.name AS closed_by_name,
            ur.name AS reviewed_by_name
          FROM cash_register_shifts s
-         JOIN cash_registers cr ON cr.id = s.cash_register_id
+         JOIN cash_registers cr ON cr.id = s.cash_register_id AND cr.company_id = s.company_id
          JOIN currencies c ON c.id = cr.currency_id
-         LEFT JOIN users uo ON uo.id = s.opened_by
-         LEFT JOIN users uc ON uc.id = s.closed_by
-         LEFT JOIN users ur ON ur.id = s.reviewed_by
+         LEFT JOIN users uo ON uo.id = s.opened_by AND uo.company_id = s.company_id
+         LEFT JOIN users uc ON uc.id = s.closed_by AND uc.company_id = s.company_id
+         LEFT JOIN users ur ON ur.id = s.reviewed_by AND ur.company_id = s.company_id
          WHERE s.id = $1 AND s.company_id = $2`,
         [id, companyId]
       );
@@ -117,6 +118,11 @@ class CashRegisterShift {
   }
 
   static async create(client, companyId, data) {
+    const openBal = round2(data.opening_balance ?? 0);
+    if (!Number.isFinite(openBal) || openBal < 0) {
+      throw new ApiError(400, 'رصيد افتتاح الوردية لا يمكن أن يكون سالباً');
+    }
+
     const r = await client.query(
       `INSERT INTO cash_register_shifts (
          company_id, cash_register_id, shift_number,
@@ -129,7 +135,7 @@ class CashRegisterShift {
         data.cash_register_id,
         data.shift_number,
         data.opened_by,
-        round2(data.opening_balance || 0),
+        openBal,
         data.notes || null,
       ]
     );

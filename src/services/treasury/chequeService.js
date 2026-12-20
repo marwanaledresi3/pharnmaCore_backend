@@ -6,10 +6,11 @@ const Cheque = require('../../models/Cheque');
 const JournalEntry = require('../../models/JournalEntry');
 const NumberingService = require('../numberingService');
 const { assertBalanced, verifyJournalEntry } = require('../journalHelper');
+const { resolveAccount } = require('../accountResolver');
 const {
   withTenantTx,
+  withTenantRead,
   round2,
-  resolveOrEnsureAccount,
   todayDb,
 } = require('./treasuryHelper');
 
@@ -27,43 +28,46 @@ const TRANSITIONS = {
   },
 };
 
-async function resolvePartyAccount(client, companyId, codes, fallbackDef) {
-  for (const c of codes) {
-    const r = await client.query(
-      `SELECT id, is_active FROM chart_of_accounts WHERE company_id = $1 AND code = $2 LIMIT 1`,
-      [companyId, c]
-    );
-    if (r.rowCount) {
-      if (!r.rows[0].is_active) throw new ApiError(400, `الحساب المحاسبي ${c} غير نشط`);
-      return r.rows[0].id;
-    }
-  }
-  return resolveOrEnsureAccount(client, companyId, fallbackDef);
+/**
+ * تحديد حساب الطرف (عميل/مورد) باستخدام accountResolver
+ */
+async function resolvePartyAccount(client, companyId, partyType) {
+  const roleKey = partyType === 'customer' ? 'ACCOUNTS_RECEIVABLE' : 'ACCOUNTS_PAYABLE';
+  return await resolveAccount(client, companyId, roleKey);
 }
 
-const list = async (companyId, filters) => Cheque.list(companyId, filters);
+const list = async (companyId, filters) =>
+  withTenantRead(companyId, (client) => Cheque.list(companyId, filters, client));
 
-const getById = async (companyId, id) => {
-  const ch = await Cheque.findById(null, companyId, id);
-  if (!ch) throw new ApiError(404, 'الشيك غير موجود');
-  return ch;
-};
+const getById = async (companyId, id) =>
+  withTenantRead(companyId, async (client) => {
+    const ch = await Cheque.findById(client, companyId, id);
+    if (!ch) throw new ApiError(404, 'الشيك غير موجود');
+    return ch;
+  });
 
 const create = async (companyId, userId, payload) => {
   return withTenantTx(companyId, userId, async (client) => {
     const { cheque_type, cheque_number, amount, issue_date, due_date } = payload;
+
     if (!['incoming', 'outgoing'].includes(cheque_type)) {
       throw new ApiError(400, 'cheque_type يجب أن يكون incoming أو outgoing');
     }
     if (!cheque_number || !String(cheque_number).trim()) {
       throw new ApiError(400, 'رقم الشيك مطلوب');
     }
+
     const amt = round2(amount);
     if (!Number.isFinite(amt) || amt <= 0) {
       throw new ApiError(400, 'مبلغ الشيك يجب أن يكون أكبر من صفر');
     }
     if (!issue_date || !due_date || due_date < issue_date) {
       throw new ApiError(400, 'تاريخ الإصدار والاستحقاق مطلوبان ويجب أن يكون الاستحقاق >= الإصدار');
+    }
+
+    const fxRate = Number(payload.exchange_rate ?? 1);
+    if (!Number.isFinite(fxRate) || fxRate <= 0) {
+      throw new ApiError(400, 'سعر الصرف (exchange_rate) غير صالح');
     }
 
     if (cheque_type === 'outgoing' && !payload.bank_account_id) {
@@ -87,6 +91,9 @@ const create = async (companyId, userId, payload) => {
       const comp = await client.query(`SELECT currency_id FROM companies WHERE id = $1`, [companyId]);
       currencyId = comp.rows[0]?.currency_id;
     }
+    if (!currencyId) {
+      throw new ApiError(400, 'تعذر تحديد عملة الشيك');
+    }
 
     const recordNumber = await NumberingService.next(client, companyId, 'cheque', {
       prefix: 'CHQ-',
@@ -100,6 +107,7 @@ const create = async (companyId, userId, payload) => {
         cheque_record_number: recordNumber,
         cheque_number: String(cheque_number).trim(),
         currency_id: currencyId,
+        exchange_rate: fxRate,
         amount: amt,
         status: 'draft',
         created_by: userId,
@@ -137,39 +145,33 @@ const transition = async (companyId, userId, chequeId, targetStatus, payload = {
       throw new ApiError(400, `لا يمكن نقل الشيك من حالة "${ch.status}" إلى "${targetStatus}"`);
     }
 
-    const today = payload.action_date || (await todayDb(client));
-    const baseAmt = round2(Number(ch.amount) * Number(ch.exchange_rate || 1));
+    const fxRate = Number(ch.exchange_rate ?? 1);
+    if (!Number.isFinite(fxRate) || fxRate <= 0) {
+      throw new ApiError(400, 'سعر الصرف المسجل على الشيك غير صالح');
+    }
 
-    const incomingClearingAcc = () => resolveOrEnsureAccount(client, companyId, {
-      code: '1118',
-      name: 'شيكات واردة برسم التحصيل',
-      accountType: 'asset',
-      parentCode: '1110',
-    });
-    const outgoingClearingAcc = () => resolveOrEnsureAccount(client, companyId, {
-      code: '2118',
-      name: 'أوراق دفع - شيكات صادرة',
-      accountType: 'liability',
-      parentCode: '2100',
-    });
+    const today = payload.action_date || (await todayDb(client));
+    const baseAmt = round2(Number(ch.amount) * fxRate);
+
+    const incomingClearingAcc = () => resolveAccount(client, companyId, 'CHEQUES_IN_TRANSIT');
+    const outgoingClearingAcc = () => resolveAccount(client, companyId, 'CHEQUES_PAYABLE');
 
     let bankAccountId = payload.bank_account_id || ch.bank_account_id;
     let jeId = null;
     let bankTxId = null;
 
-    // ─── حالات الشيكات الواردة ──────────────────────────────────────
     if (ch.cheque_type === 'incoming') {
       if (targetStatus === 'received') {
         const clearingId = await incomingClearingAcc();
-        const arId = payload.counter_account_id || await resolvePartyAccount(
-          client, companyId, ['1120', '112'],
-          { code: '1120', name: 'الذمم المدينة (العملاء)', accountType: 'asset', parentCode: '1100' }
-        );
+        const arId = payload.counter_account_id || await resolvePartyAccount(client, companyId, 'customer');
+
         const lines = [
           { account_id: clearingId, debit: baseAmt, credit: 0, description: `استلام شيك وارد ${ch.cheque_number}` },
           { account_id: arId, debit: 0, credit: baseAmt, description: `شيك وارد ${ch.cheque_number}` },
         ];
+
         assertBalanced(lines, 'في استلام الشيك الوارد');
+
         const je = await JournalEntry.create(client, companyId, {
           entry_date: today,
           description: `استلام شيك وارد رقم ${ch.cheque_number}`,
@@ -178,6 +180,7 @@ const transition = async (companyId, userId, chequeId, targetStatus, payload = {
           created_by: userId,
           lines,
         });
+
         await verifyJournalEntry(client, je.id, 'في استلام الشيك الوارد');
         await JournalEntry.post(client, companyId, je.id, userId);
         jeId = je.id;
@@ -195,6 +198,7 @@ const transition = async (companyId, userId, chequeId, targetStatus, payload = {
           { account_id: bankAcc.account_id, debit: baseAmt, credit: 0, description: `تحصيل شيك ${ch.cheque_number}` },
           { account_id: clearingId, debit: 0, credit: baseAmt, description: `إقفال شيك برسم التحصيل ${ch.cheque_number}` },
         ];
+
         assertBalanced(lines, 'في تحصيل الشيك الوارد');
 
         const je = await JournalEntry.create(client, companyId, {
@@ -205,6 +209,7 @@ const transition = async (companyId, userId, chequeId, targetStatus, payload = {
           created_by: userId,
           lines,
         });
+
         await verifyJournalEntry(client, je.id, 'في تحصيل الشيك الوارد');
         await JournalEntry.post(client, companyId, je.id, userId);
         jeId = je.id;
@@ -220,7 +225,7 @@ const transition = async (companyId, userId, chequeId, targetStatus, payload = {
           direction: 'in',
           amount: ch.amount,
           currency_id: ch.currency_id,
-          exchange_rate: ch.exchange_rate,
+          exchange_rate: fxRate,
           counter_account_id: clearingId,
           source_type: 'cheque',
           source_id: ch.id,
@@ -237,15 +242,15 @@ const transition = async (companyId, userId, chequeId, targetStatus, payload = {
 
       if (targetStatus === 'returned') {
         const clearingId = await incomingClearingAcc();
-        const arId = payload.counter_account_id || await resolvePartyAccount(
-          client, companyId, ['1120', '112'],
-          { code: '1120', name: 'الذمم المدينة (العملاء)', accountType: 'asset', parentCode: '1100' }
-        );
+        const arId = payload.counter_account_id || await resolvePartyAccount(client, companyId, 'customer');
+
         const lines = [
           { account_id: arId, debit: baseAmt, credit: 0, description: `ارتجاع شيك وارد ${ch.cheque_number}` },
           { account_id: clearingId, debit: 0, credit: baseAmt, description: `إلغاء شيك برسم التحصيل ${ch.cheque_number}` },
         ];
+
         assertBalanced(lines, 'في ارتجاع الشيك الوارد');
+
         const je = await JournalEntry.create(client, companyId, {
           entry_date: today,
           description: `ارتجاع شيك وارد رقم ${ch.cheque_number}`,
@@ -254,25 +259,25 @@ const transition = async (companyId, userId, chequeId, targetStatus, payload = {
           created_by: userId,
           lines,
         });
+
         await verifyJournalEntry(client, je.id, 'في ارتجاع الشيك الوارد');
         await JournalEntry.post(client, companyId, je.id, userId);
         jeId = je.id;
       }
     }
 
-    // ─── حالات الشيكات الصادرة ──────────────────────────────────────
     if (ch.cheque_type === 'outgoing') {
       if (targetStatus === 'issued') {
         const clearingId = await outgoingClearingAcc();
-        const apId = payload.counter_account_id || await resolvePartyAccount(
-          client, companyId, ['2110', '211'],
-          { code: '2110', name: 'الذمم الدائنة (الموردون)', accountType: 'liability', parentCode: '2100' }
-        );
+        const apId = payload.counter_account_id || await resolvePartyAccount(client, companyId, 'supplier');
+
         const lines = [
           { account_id: apId, debit: baseAmt, credit: 0, description: `إصدار شيك صادر ${ch.cheque_number}` },
           { account_id: clearingId, debit: 0, credit: baseAmt, description: `شيك صادر ${ch.cheque_number}` },
         ];
+
         assertBalanced(lines, 'في إصدار الشيك الصادر');
+
         const je = await JournalEntry.create(client, companyId, {
           entry_date: today,
           description: `إصدار شيك صادر رقم ${ch.cheque_number}`,
@@ -281,6 +286,7 @@ const transition = async (companyId, userId, chequeId, targetStatus, payload = {
           created_by: userId,
           lines,
         });
+
         await verifyJournalEntry(client, je.id, 'في إصدار الشيك الصادر');
         await JournalEntry.post(client, companyId, je.id, userId);
         jeId = je.id;
@@ -298,10 +304,12 @@ const transition = async (companyId, userId, chequeId, targetStatus, payload = {
         }
 
         const clearingId = await outgoingClearingAcc();
+
         const lines = [
           { account_id: clearingId, debit: baseAmt, credit: 0, description: `صرف شيك صادر ${ch.cheque_number}` },
           { account_id: bankAcc.account_id, debit: 0, credit: baseAmt, description: `صرف شيك ${ch.cheque_number}` },
         ];
+
         assertBalanced(lines, 'في صرف الشيك الصادر');
 
         const je = await JournalEntry.create(client, companyId, {
@@ -312,6 +320,7 @@ const transition = async (companyId, userId, chequeId, targetStatus, payload = {
           created_by: userId,
           lines,
         });
+
         await verifyJournalEntry(client, je.id, 'في صرف الشيك الصادر');
         await JournalEntry.post(client, companyId, je.id, userId);
         jeId = je.id;
@@ -327,7 +336,7 @@ const transition = async (companyId, userId, chequeId, targetStatus, payload = {
           direction: 'out',
           amount: ch.amount,
           currency_id: ch.currency_id,
-          exchange_rate: ch.exchange_rate,
+          exchange_rate: fxRate,
           counter_account_id: clearingId,
           source_type: 'cheque',
           source_id: ch.id,
@@ -344,15 +353,15 @@ const transition = async (companyId, userId, chequeId, targetStatus, payload = {
 
       if (targetStatus === 'returned' || (targetStatus === 'cancelled' && ch.status !== 'draft')) {
         const clearingId = await outgoingClearingAcc();
-        const apId = payload.counter_account_id || await resolvePartyAccount(
-          client, companyId, ['2110', '211'],
-          { code: '2110', name: 'الذمم الدائنة (الموردون)', accountType: 'liability', parentCode: '2100' }
-        );
+        const apId = payload.counter_account_id || await resolvePartyAccount(client, companyId, 'supplier');
+
         const lines = [
           { account_id: clearingId, debit: baseAmt, credit: 0, description: `إلغاء/ارتجاع شيك صادر ${ch.cheque_number}` },
           { account_id: apId, debit: 0, credit: baseAmt, description: `إعادة ذمة مورد - شيك ${ch.cheque_number}` },
         ];
+
         assertBalanced(lines, 'في إلغاء/ارتجاع الشيك الصادر');
+
         const je = await JournalEntry.create(client, companyId, {
           entry_date: today,
           description: `${targetStatus === 'returned' ? 'ارتجاع' : 'إلغاء'} شيك صادر رقم ${ch.cheque_number}`,
@@ -361,6 +370,7 @@ const transition = async (companyId, userId, chequeId, targetStatus, payload = {
           created_by: userId,
           lines,
         });
+
         await verifyJournalEntry(client, je.id, 'في إلغاء/ارتجاع الشيك الصادر');
         await JournalEntry.post(client, companyId, je.id, userId);
         jeId = je.id;

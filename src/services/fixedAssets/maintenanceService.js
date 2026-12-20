@@ -5,7 +5,7 @@ const JournalEntry = require('../../models/JournalEntry');
 const {
   round2,
   assertBalanced,
-  requireActiveAccounts,
+  requireActiveAccountsByRole,
   verifyJournalEntry,
 } = require('../journalHelper');
 
@@ -18,15 +18,10 @@ async function setAuditContext(client, companyId, userId) {
 
 async function assertCostCenterValid(client, companyId, costCenterId) {
   if (!costCenterId) return;
-
   const res = await client.query(
-    `SELECT id, is_active
-       FROM cost_centers
-      WHERE id = $1 AND company_id = $2
-      LIMIT 1`,
+    `SELECT id, is_active FROM cost_centers WHERE id = $1 AND company_id = $2 LIMIT 1`,
     [costCenterId, companyId]
   );
-
   if (!res.rowCount) {
     throw new ApiError(400, 'مركز التكلفة (cost_center_id) غير موجود في هذه الشركة');
   }
@@ -35,18 +30,36 @@ async function assertCostCenterValid(client, companyId, costCenterId) {
   }
 }
 
+async function assertSupplierValid(client, companyId, supplierId) {
+  if (!supplierId) return;
+  const res = await client.query(
+    `SELECT id FROM suppliers WHERE id = $1 AND company_id = $2 LIMIT 1`,
+    [supplierId, companyId]
+  );
+  if (!res.rowCount) {
+    throw new ApiError(400, 'المورد (supplier_id) غير موجود في هذه الشركة');
+  }
+}
+
+async function assertAccountValid(client, companyId, accountId, fieldName) {
+  const res = await client.query(
+    `SELECT id, is_active FROM chart_of_accounts WHERE id = $1 AND company_id = $2 LIMIT 1`,
+    [accountId, companyId]
+  );
+  if (!res.rowCount) {
+    throw new ApiError(400, `الحساب (${fieldName}) غير موجود في هذه الشركة`);
+  }
+  if (res.rows[0].is_active === false) {
+    throw new ApiError(400, `الحساب (${fieldName}) غير نشط`);
+  }
+}
+
 async function assertPeriodOpen(client, companyId, entryDate) {
   if (!entryDate) return;
-
   const res = await client.query(
-    `SELECT id, name, status
-       FROM accounting_periods
-      WHERE company_id = $1
-        AND $2::date BETWEEN start_date AND end_date
-      LIMIT 1`,
+    `SELECT id, name, status FROM accounting_periods WHERE company_id = $1 AND $2::date BETWEEN start_date AND end_date LIMIT 1`,
     [companyId, entryDate]
   );
-
   const period = res.rows[0];
   if (period && ['locked', 'closed'].includes(period.status)) {
     throw new ApiError(
@@ -56,6 +69,11 @@ async function assertPeriodOpen(client, companyId, entryDate) {
   }
 }
 
+/**
+ * تسجيل صيانة أصل ثابت عبر roleKeys:
+ *   - FIXED_ASSETS_DEFAULT
+ *   - DEPRECIATION_EXPENSE
+ */
 const createMaintenance = async (companyId, userId, assetId, payload) => {
   const {
     maintenance_date,
@@ -74,18 +92,18 @@ const createMaintenance = async (companyId, userId, assetId, payload) => {
 
   const isCap = Boolean(is_capitalized || capitalize);
   const costNum = round2(cost);
+
   if (!Number.isFinite(costNum) || costNum < 0) {
     throw new ApiError(400, 'تكلفة الصيانة يجب أن تكون 0 أو أكبر');
   }
-
   if (!description || !String(description).trim()) {
     throw new ApiError(400, 'وصف الصيانة (description) مطلوب');
   }
 
   const mDate = maintenance_date || new Date().toISOString().slice(0, 10);
-
   const client = await pool.connect();
   let transactionStarted = false;
+  let destroyClient = false;
 
   try {
     await client.query('BEGIN');
@@ -96,6 +114,10 @@ const createMaintenance = async (companyId, userId, assetId, payload) => {
       await assertCostCenterValid(client, companyId, cost_center_id);
     }
 
+    if (supplier_id) {
+      await assertSupplierValid(client, companyId, supplier_id);
+    }
+
     if (costNum > 0) {
       await assertPeriodOpen(client, companyId, mDate);
     }
@@ -103,11 +125,13 @@ const createMaintenance = async (companyId, userId, assetId, payload) => {
     const lockRes = await client.query(
       `SELECT fa.*, ac.asset_account_id, ac.depreciation_expense_account_id
        FROM fixed_assets fa
-       LEFT JOIN asset_categories ac ON ac.id = fa.category_id
+       LEFT JOIN asset_categories ac
+         ON ac.id = fa.category_id AND ac.company_id = fa.company_id
        WHERE fa.id = $1 AND fa.company_id = $2
        FOR UPDATE OF fa`,
       [assetId, companyId]
     );
+
     const asset = lockRes.rows[0];
     if (!asset) throw new ApiError(404, 'الأصل الثابت غير موجود');
     if (['disposed', 'sold', 'written_off'].includes(asset.status)) {
@@ -124,16 +148,21 @@ const createMaintenance = async (companyId, userId, assetId, payload) => {
         throw new ApiError(400, 'payment_account_id مطلوب عند وجود تكلفة صيانة');
       }
 
-      const accMap = await requireActiveAccounts(
+      await assertAccountValid(client, companyId, payment_account_id, 'payment_account_id');
+      if (expense_account_id) {
+        await assertAccountValid(client, companyId, expense_account_id, 'expense_account_id');
+      }
+
+      const defaultAccounts = await requireActiveAccountsByRole(
         client,
         companyId,
-        ['1211', '5250'],
+        ['FIXED_ASSETS_DEFAULT', 'DEPRECIATION_EXPENSE'],
         'في تسجيل صيانة أصل ثابت'
       );
 
       const debitAccountId = isCap
-        ? (asset.asset_account_id || accMap['1211'])
-        : (expense_account_id || asset.depreciation_expense_account_id || accMap['5250']);
+        ? (asset.asset_account_id || defaultAccounts.FIXED_ASSETS_DEFAULT)
+        : (expense_account_id || asset.depreciation_expense_account_id || defaultAccounts.DEPRECIATION_EXPENSE);
 
       const lines = [
         {
@@ -229,50 +258,62 @@ const createMaintenance = async (companyId, userId, assetId, payload) => {
     };
   } catch (err) {
     if (transactionStarted) {
-      try { await client.query('ROLLBACK'); }
-      catch (e) { console.error('[maintenanceService.createMaintenance] ROLLBACK failed:', e.message); }
+      try {
+        await client.query('ROLLBACK');
+      } catch (e) {
+        destroyClient = true;
+        console.error('[maintenanceService.createMaintenance] ROLLBACK failed:', e.message);
+      }
     }
     throw err;
   } finally {
-    client.release();
+    client.release(destroyClient);
   }
 };
 
 const listMaintenances = async (companyId, { asset_id, cost_center_id, date_from, date_to } = {}) => {
-  const params = [companyId];
-  const conds = ['am.company_id = $1'];
+  const client = await pool.connect();
+  let destroyClient = false;
 
-  if (asset_id) {
-    params.push(asset_id);
-    conds.push(`am.asset_id = $${params.length}`);
-  }
-  if (cost_center_id) {
-    params.push(cost_center_id);
-    conds.push(`fa.cost_center_id = $${params.length}`);
-  }
-  if (date_from) {
-    params.push(date_from);
-    conds.push(`am.maintenance_date >= $${params.length}`);
-  }
-  if (date_to) {
-    params.push(date_to);
-    conds.push(`am.maintenance_date <= $${params.length}`);
-  }
+  try {
+    await setAuditContext(client, companyId, null);
 
-  const { rows } = await pool.query(
-    `SELECT
-       am.*,
-       fa.asset_number,
-       fa.name AS asset_name,
-       fa.cost_center_id
-     FROM asset_maintenance am
-     JOIN fixed_assets fa ON fa.id = am.asset_id
-     WHERE ${conds.join(' AND ')}
-     ORDER BY am.maintenance_date DESC, am.created_at DESC`,
-    params
-  );
+    const params = [companyId];
+    const conds = ['am.company_id = $1'];
 
-  return rows;
+    if (asset_id) {
+      params.push(asset_id);
+      conds.push(`am.asset_id = $${params.length}`);
+    }
+    if (cost_center_id) {
+      params.push(cost_center_id);
+      conds.push(`fa.cost_center_id = $${params.length}`);
+    }
+    if (date_from) {
+      params.push(date_from);
+      conds.push(`am.maintenance_date >= $${params.length}`);
+    }
+    if (date_to) {
+      params.push(date_to);
+      conds.push(`am.maintenance_date <= $${params.length}`);
+    }
+
+    const { rows } = await client.query(
+      `SELECT am.*, fa.asset_number, fa.name AS asset_name, fa.cost_center_id
+       FROM asset_maintenance am
+       JOIN fixed_assets fa ON fa.id = am.asset_id AND fa.company_id = am.company_id
+       WHERE ${conds.join(' AND ')}
+       ORDER BY am.maintenance_date DESC, am.created_at DESC`,
+      params
+    );
+
+    return rows;
+  } catch (err) {
+    destroyClient = true;
+    throw err;
+  } finally {
+    client.release(destroyClient);
+  }
 };
 
 module.exports = {

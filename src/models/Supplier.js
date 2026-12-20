@@ -18,7 +18,7 @@ class Supplier {
     params.push(limit, offset);
 
     const rows = await pool.query(
-      `SELECT s.id, s.source_company_id , s.name, s.phone, s.email, s.address, s.tax_number,
+      `SELECT s.id, s.source_company_id, s.connected_company_id  , s.name, s.phone, s.email, s.address, s.tax_number,
               s.account_id, s.is_active, s.created_at
        FROM suppliers s
        WHERE ${conds.join(' AND ')}
@@ -44,7 +44,7 @@ class Supplier {
 
   static async findById(companyId, id) {
     const r = await pool.query(
-      `SELECT id,source_company_id user_id, name, phone, email, address, tax_number,
+      `SELECT id,source_company_id, connected_company_id, user_id, name, phone, email, address, tax_number,
               account_id, is_active, created_at
        FROM suppliers WHERE id = $1 AND company_id = $2`,
       [id, companyId]
@@ -54,6 +54,43 @@ class Supplier {
 
   
 static async create(client, companyId, data) {
+  const networkCompanyId =
+    data.connected_company_id || data.source_company_id || null;
+  const sourceCompanyId = networkCompanyId;
+  const connectedCompanyId = networkCompanyId;
+
+  if (networkCompanyId) {
+    const existing = await client.query(
+      `SELECT id, name, code, phone, email, address, tax_number,
+              source_company_id, connected_company_id,
+              is_active, created_at
+       FROM suppliers
+       WHERE company_id = $1
+         AND (source_company_id = $2 OR connected_company_id = $2)
+       LIMIT 1`,
+      [companyId, networkCompanyId]
+    );
+
+    if (existing.rows[0]) {
+      if (
+        existing.rows[0].source_company_id !== networkCompanyId ||
+        existing.rows[0].connected_company_id !== networkCompanyId
+      ) {
+        const repaired = await client.query(
+          `UPDATE suppliers
+           SET source_company_id = $2,
+               connected_company_id = $2
+           WHERE id = $1
+           RETURNING id, name, code, phone, email, address, tax_number,
+                     source_company_id, connected_company_id,
+                     is_active, created_at`,
+          [existing.rows[0].id, networkCompanyId]
+        );
+        return repaired.rows[0];
+      }
+      return existing.rows[0];
+    }
+  }
   const r = await client.query(
     `INSERT INTO suppliers (
       company_id,
@@ -65,7 +102,8 @@ static async create(client, companyId, data) {
       tax_number,
       account_id,
       code,
-      source_company_id
+      source_company_id,
+      connected_company_id
     )
     VALUES (
       $1, $2, $3, $4, $5, $6, $7, $8,
@@ -75,13 +113,13 @@ static async create(client, companyId, data) {
         FROM suppliers
         WHERE company_id = $1
       ),
-      $9
+      $9, $10
     )
     ON CONFLICT (company_id, source_company_id)
       WHERE source_company_id IS NOT NULL
     DO NOTHING
-    RETURNING id, name, code, phone, email,
-              is_active, created_at`,
+    RETURNING id, name, code, phone, email, address, tax_number,
+              source_company_id, connected_company_id, is_active, created_at`,
     [
       companyId,
       data.user_id || null,
@@ -91,21 +129,23 @@ static async create(client, companyId, data) {
       data.address || null,
       data.tax_number || null,
       data.account_id || null,
-      data.source_company_id || null,
+      sourceCompanyId,
+      connectedCompanyId,
     ]
   );
 
   if (r.rows[0]) return r.rows[0];
 
-  if (data.source_company_id) {
+  if (sourceCompanyId) {
     const existing = await client.query(
-      `SELECT id, name, code, phone, email,
+      `SELECT id, name, code, phone, email, address, tax_number,
+              source_company_id, connected_company_id,
               is_active, created_at
        FROM suppliers
        WHERE company_id = $1
-         AND source_company_id = $2
+         AND (source_company_id = $2 OR connected_company_id = $2)
        LIMIT 1`,
-      [companyId, data.source_company_id]
+      [companyId, sourceCompanyId]
     );
 
     if (existing.rows[0]) return existing.rows[0];
@@ -116,7 +156,8 @@ static async create(client, companyId, data) {
 
   static async update(companyId, id, payload) {
     const allowed = ['name', 'phone', 'email', 'address', 'tax_number',
-                     'account_id', 'is_active', 'user_id'];
+                     'account_id', 'is_active', 'user_id',
+                     'source_company_id', 'connected_company_id'];
     const fields = [];
     const params = [];
     for (const k of allowed) {

@@ -38,25 +38,47 @@ async function calculateTotals(client, {
       throw new ApiError(400, 'Bonus quantity must be >= 0');
 
     let conversionFactor = 1;
+    let unitSellingPrice = null;
     if (item.unit_id) {
+      const unitCompanyId = isNetwork ? supplierCompanyId : companyId;
+      const unitProductId = isNetwork
+        ? item.supplier_product_id || item.product_id
+        : item.product_id;
       const unitResult = await client.query(
-        `SELECT pu.conversion_factor
+        `SELECT pu.conversion_factor, pu.sale_price
          FROM product_units pu
          JOIN products p ON p.id = pu.product_id
          WHERE pu.product_id = $1 AND pu.unit_id = $2 AND p.company_id = $3`,
-        [item.product_id, item.unit_id, companyId]
+        [unitProductId, item.unit_id, unitCompanyId]
       );
       if (!unitResult.rowCount) {
-        throw new ApiError(400, `Unit not configured for product ${item.product_id}`);
-      }
-      conversionFactor = Number(unitResult.rows[0].conversion_factor);
-      if (!Number.isFinite(conversionFactor) || conversionFactor <= 0) {
-        throw new ApiError(400, 'Invalid conversion_factor');
+        const productRes = await client.query(
+          `SELECT name FROM products WHERE id = $1 AND company_id = $2`,
+          [unitProductId, unitCompanyId]
+        );
+        const productName = productRes.rowCount ? productRes.rows[0].name : unitProductId;
+        throw new ApiError(
+          400,
+          `الوحدة المختارة غير مهيأة للمنتج "${productName}". يرجى إضافة الوحدة في بيانات المنتج أولاً.`
+        );
+      } else {
+        conversionFactor = Number(unitResult.rows[0].conversion_factor);
+        unitSellingPrice = unitResult.rows[0].sale_price == null
+          ? null
+          : Number(unitResult.rows[0].sale_price);
+        if (!Number.isFinite(conversionFactor) || conversionFactor <= 0) {
+          throw new ApiError(400, 'Invalid conversion_factor');
+        }
+        if (unitSellingPrice !== null && !Number.isFinite(unitSellingPrice)) {
+          throw new ApiError(400, 'Invalid unit sale price');
+        }
       }
     }
 
     const enriched = isNetwork
-      ? await computeNetworkItem(client, { item, paidQty, supplierCompanyId, conversionFactor })
+      ? await computeNetworkItem(client, {
+          item, paidQty, supplierCompanyId, conversionFactor, unitSellingPrice,
+        })
       : await computeLocalItem(client, { item, paidQty, companyId, conversionFactor });
 
     if (!enriched) throw new ApiError(400, `Failed to calculate product ${item.product_id}`);
@@ -146,45 +168,58 @@ async function calculateTotals(client, {
   };
 }
 
-async function computeNetworkItem(client, { item, paidQty, supplierCompanyId, conversionFactor }) {
+async function computeNetworkItem(client, {
+  item,
+  paidQty,
+  supplierCompanyId,
+  conversionFactor,
+  unitSellingPrice,
+}) {
+  // إذا لم يُرسل معرّف منتج المورد، افترض أن المنتج المحلي هو نفسه منتج المورد
   if (!item.supplier_product_id) {
-    throw new ApiError(400, `supplier_product_id is required for network supplier items (product ${item.product_id})`);
+    item.supplier_product_id = item.product_id;
   }
 
   const baseQty = paidQty * conversionFactor;
 
   const stockRow = await client.query(
     `SELECT
-       COALESCE(SUM(pb.quantity), 0)::numeric AS total_qty,
-       COALESCE(
-         (SELECT pb2.cost_price FROM product_batches pb2
-          JOIN warehouses w2 ON w2.id = pb2.warehouse_id
-          WHERE pb2.product_id = $1 AND w2.company_id = $2 AND w2.is_active = TRUE
-            AND pb2.quantity > 0 AND (pb2.expiry_date IS NULL OR pb2.expiry_date > CURRENT_DATE)
-          ORDER BY pb2.expiry_date ASC NULLS LAST LIMIT 1),
-         0
-       )::numeric AS supplier_price
-     FROM product_batches pb
-     JOIN warehouses w ON w.id = pb.warehouse_id
-     WHERE pb.product_id = $1 AND w.company_id = $2 AND w.is_active = TRUE
-       AND pb.quantity > 0 AND (pb.expiry_date IS NULL OR pb.expiry_date > CURRENT_DATE)`,
+       p.selling_price::numeric AS supplier_selling_price,
+       COALESCE(stock.total_qty, 0)::numeric AS total_qty
+     FROM products p
+     LEFT JOIN LATERAL (
+       SELECT COALESCE(SUM(pb.quantity), 0)::numeric AS total_qty
+       FROM product_batches pb
+       JOIN warehouses w ON w.id = pb.warehouse_id
+       WHERE pb.product_id = p.id
+         AND pb.company_id = p.company_id
+         AND w.company_id = p.company_id
+         AND w.is_active = TRUE
+         AND pb.quantity > 0
+         AND (pb.expiry_date IS NULL OR pb.expiry_date > CURRENT_DATE)
+     ) stock ON TRUE
+     WHERE p.id = $1 AND p.company_id = $2 AND p.is_active = TRUE`,
     [item.supplier_product_id, supplierCompanyId]
   );
+  if (!stockRow.rowCount) {
+    throw new ApiError(409, `لا يوجد منتج نشط للمورد للصنف ${item.product_id}`);
+  }
 
   const totalQty = Number(stockRow.rows[0].total_qty);
-  const supplierPriceBase = Number(stockRow.rows[0].supplier_price);
+  const supplierPriceBase = Number(stockRow.rows[0].supplier_selling_price);
 
   if (!Number.isFinite(supplierPriceBase) || supplierPriceBase < 0) {
-    throw new ApiError(409, `لا يوجد سعر معتمد للمورد للصنف ${item.product_id}`);
-  }
-  if (supplierPriceBase === 0) {
-    throw new ApiError(409, `سعر المورد صفر للصنف ${item.product_id} — تحقق من دفعات المخزون`);
+    throw new ApiError(409, `لا يوجد سعر بيع محدد للمورد للصنف ${item.product_id}`);
   }
 
-  const pricePerSelectedUnit = round2(supplierPriceBase * conversionFactor);
+  const pricePerSelectedUnit = round2(
+    unitSellingPrice == null
+      ? supplierPriceBase * conversionFactor
+      : unitSellingPrice
+  );
 
   await assertMinSellingPrice(client, {
-    productId: item.product_id,
+    productId: item.supplier_product_id || item.product_id,
     unitId: item.unit_id || null,
     sellingPrice: pricePerSelectedUnit,
   });
@@ -223,8 +258,8 @@ async function computeNetworkItem(client, { item, paidQty, supplierCompanyId, co
     tax_amount: 0,
     line_total: netSubtotal,
     supplier_price_base: supplierPriceBase,
-    batch_number: null,
-    expiry_date: null,
+    batch_number: item.batch_number || null,
+    expiry_date: item.expiry_date || null,
     margin_rate: Number(item.margin_rate) || 0,
     computed_selling_price: Number(item.computed_selling_price) || 0,
     override_selling_price: item.override_selling_price ?? null,

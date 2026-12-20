@@ -31,7 +31,6 @@ pool.query('SELECT 1')
 
 module.exports = { pool };
 
-
 // helper: نفّذ fn داخل transaction مع ضبط الجلسة
 async function withTransaction(session, fn) {
   const client = await pool.connect();

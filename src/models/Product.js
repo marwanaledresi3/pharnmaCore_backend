@@ -618,7 +618,7 @@ class Product {
       await client.query('BEGIN');
 
       const existingRes = await client.query(
-        `SELECT id, item_type, track_inventory, track_batches, track_expiry, base_unit_id
+        `SELECT id, item_type, track_inventory, track_batches, track_expiry, base_unit_id, unit
          FROM products WHERE id = $1 AND company_id = $2`,
         [id, companyId]
       );
@@ -698,26 +698,47 @@ class Product {
       }
 
       if (payload.base_unit_id !== undefined) {
-        if (payload.base_unit_id) {
-          const u = await client.query(
-            `SELECT id FROM units WHERE id = $1 AND company_id = $2`,
-            [payload.base_unit_id, companyId]
-          );
-          if (!u.rowCount) {
-            throw new ApiError(400, `Base unit ${payload.base_unit_id} not found`);
-          }
+        const nextBaseUnitId = payload.base_unit_id || null;
+        const baseUnitChanged = nextBaseUnitId !== existing.base_unit_id;
 
+        if (baseUnitChanged && nextBaseUnitId) {
+          const unitResult = await client.query(
+            `SELECT id FROM units WHERE id = $1 AND company_id = $2`,
+            [nextBaseUnitId, companyId]
+          );
+          if (!unitResult.rowCount) {
+            throw new ApiError(400, `Base unit ${nextBaseUnitId} not found`);
+          }
+        }
+
+        if (baseUnitChanged) {
           const stock = await client.query(
             `SELECT COALESCE(SUM(quantity), 0)::numeric AS qty
              FROM product_batches WHERE product_id = $1 AND company_id = $2`,
             [id, companyId]
           );
           if (Number(stock.rows[0].qty) > 0) {
-            throw new ApiError(400, 'Cannot change base unit while product has stock');
+            if (existing.base_unit_id) {
+              throw new ApiError(400, 'Cannot change base unit while product has stock');
+            }
+
+            const existingUnitLinks = await client.query(
+              `SELECT 1 FROM product_units WHERE product_id = $1 LIMIT 1`,
+              [id]
+            );
+            if (existingUnitLinks.rowCount > 0) {
+              throw new ApiError(
+                400,
+                'Cannot assign a base unit while product has stock and existing unit links'
+              );
+            }
           }
         }
-        params.push(payload.base_unit_id || null);
-        fields.push(`base_unit_id = $${params.length}`);
+
+        if (baseUnitChanged) {
+          params.push(nextBaseUnitId);
+          fields.push(`base_unit_id = $${params.length}`);
+        }
       }
 
       if (!fields.length) {
@@ -742,7 +763,10 @@ class Product {
         return null;
       }
 
-      if (payload.base_unit_id !== undefined) {
+      if (
+        payload.base_unit_id !== undefined &&
+        (payload.base_unit_id || null) !== existing.base_unit_id
+      ) {
         if (existing.base_unit_id) {
           await client.query(
             `DELETE FROM product_units WHERE product_id = $1 AND unit_id = $2`,

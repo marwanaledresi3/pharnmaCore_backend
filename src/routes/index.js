@@ -16,6 +16,7 @@ router.use('/tax-rates', require('./taxRateRoutes'));
 
 router.use('/onboarding', require('./onboardingRoutes'));
 router.use('/provisioning', require('./companyProvisioningRoutes'));
+router.use('/opening-balances', require('./openingBalanceRoutes'));
 
 router.use('/preferences', require('./userPreferenceRoutes'));
 router.use('/analytics',   require('./executiveReportRoutes'));

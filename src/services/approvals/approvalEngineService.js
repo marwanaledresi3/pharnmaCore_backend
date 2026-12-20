@@ -10,7 +10,6 @@ const { withTenantTx, setTenantContext } = require('../treasury/treasuryHelper')
 const { pickMatchingWorkflow } = require('./approvalConditionEvaluator');
 const { resolveStepApprover } = require('./approvalApproverResolver');
 
-// قائمة بيضاء للجداول المربوطة بمحرك الموافقات لضمان أمان التحديث التلقائي
 const ENTITY_SYNC_TABLES = new Set([
   'purchase_orders',
   'sales_orders',
@@ -37,7 +36,7 @@ const ENTITY_SYNC_TABLES = new Set([
   'subcontractor_contracts',
   'subcontractor_bills',
   'purchase_requests',
-'sales_quotations',
+  'sales_quotations',
 ]);
 
 const TABLES_WITH_STATUS_SYNC = new Set([
@@ -64,7 +63,7 @@ const TABLES_WITH_STATUS_SYNC = new Set([
   'subcontractor_contracts',
   'subcontractor_bills',
   'purchase_requests',
-'sales_quotations',
+  'sales_quotations',
 ]);
 
 const TABLES_WITH_APPROVAL_COLUMNS = new Set([
@@ -83,7 +82,7 @@ const TABLES_WITH_APPROVAL_COLUMNS = new Set([
 
 async function syncEntityDocument(client, companyId, entityTable, entityId, {
   approvalRequestId,
-  targetStatus, // 'pending_approval' | 'approved' | 'rejected' | 'returned_for_edit' | 'draft'
+  targetStatus,
   actorUserId = null,
   comment = null,
 }) {
@@ -126,8 +125,6 @@ async function syncEntityDocument(client, companyId, entityTable, entityId, {
     return;
   }
 
-  // ── دورة مستندات المبيعات والمشتريات (2026-12-02) ──
-  // عند الرفض: احفظ السبب
   if (targetStatus === 'rejected' && ['purchase_requests', 'sales_quotations'].includes(entityTable)) {
     await client.query(
       `UPDATE ${entityTable}
@@ -139,7 +136,6 @@ async function syncEntityDocument(client, companyId, entityTable, entityId, {
     return;
   }
 
-  // عند الإعادة للتعديل: امسح سبب الرفض القديم
   if (targetStatus === 'returned_for_edit' && ['purchase_requests', 'sales_quotations'].includes(entityTable)) {
     await client.query(
       `UPDATE ${entityTable}
@@ -166,7 +162,11 @@ async function syncEntityDocument(client, companyId, entityTable, entityId, {
 async function notifyStepApprovers(companyId, request, activeSteps) {
   if (!activeSteps || activeSteps.length === 0) return;
   const notifyClient = await pool.connect();
+  let destroyClient = false;
   try {
+    await notifyClient.query('BEGIN');
+    await setTenantContext(notifyClient, companyId, null);
+
     const userIds = new Set();
     for (const st of activeSteps) {
       if (st.assigned_user_id) {
@@ -175,8 +175,9 @@ async function notifyStepApprovers(companyId, request, activeSteps) {
         const r = await notifyClient.query(
           `SELECT ur.user_id
            FROM user_roles ur
-           JOIN users u ON u.id = ur.user_id
-           WHERE ur.role_id = $1 AND u.company_id = $2 AND u.is_active = TRUE`,
+           JOIN roles ro ON ro.id = ur.role_id AND ro.company_id = $2
+           JOIN users u ON u.id = ur.user_id AND u.company_id = $2 AND u.is_active = TRUE
+           WHERE ur.role_id = $1`,
           [st.assigned_role_id, companyId]
         );
         for (const row of r.rows) userIds.add(row.user_id);
@@ -202,16 +203,26 @@ async function notifyStepApprovers(companyId, request, activeSteps) {
         uniqueKey: `approval_pending:${request.id}:rev${request.revision_count}:step${request.current_step_order}:u${uid}`,
       });
     }
+    await notifyClient.query('COMMIT');
   } catch (e) {
+    try {
+      await notifyClient.query('ROLLBACK');
+    } catch (_) {
+      destroyClient = true;
+    }
     console.error('[approvalEngine] notifyStepApprovers failed:', e.message);
   } finally {
-    notifyClient.release();
+    notifyClient.release(destroyClient);
   }
 }
 
 async function notifyRequester(companyId, request, outcome, comment = null) {
   const notifyClient = await pool.connect();
+  let destroyClient = false;
   try {
+    await notifyClient.query('BEGIN');
+    await setTenantContext(notifyClient, companyId, null);
+
     const labels = {
       approved: 'تم اعتماد طلبك',
       rejected: 'تم رفض طلبك',
@@ -234,16 +245,19 @@ async function notifyRequester(companyId, request, outcome, comment = null) {
       referenceId: request.id,
       uniqueKey: `approval_outcome:${request.id}:rev${request.revision_count}:${outcome}`,
     });
+    await notifyClient.query('COMMIT');
   } catch (e) {
+    try {
+      await notifyClient.query('ROLLBACK');
+    } catch (_) {
+      destroyClient = true;
+    }
     console.error('[approvalEngine] notifyRequester failed:', e.message);
   } finally {
-    notifyClient.release();
+    notifyClient.release(destroyClient);
   }
 }
 
-/**
- * تفعيل أول مجموعة خطوات صالحة مع تخطي الخطوات المسموح بتخطيها إذا كان المعتمد هو مقدم الطلب
- */
 async function activateNextStepGroup(client, companyId, request, revisionNo, startOrder) {
   const stepsRes = await client.query(
     `SELECT * FROM approval_request_steps
@@ -263,7 +277,6 @@ async function activateNextStepGroup(client, companyId, request, revisionNo, sta
     const activated = [];
 
     for (const st of group) {
-      // تخطي اختياري إذا كان القالب يسمح وكانت الخطوة لمقدم الطلب نفسه
       const wfStepRes = st.workflow_step_id
         ? await client.query(
             `SELECT can_skip_if_requester_is_approver, sla_hours
@@ -323,9 +336,6 @@ async function activateNextStepGroup(client, companyId, request, revisionNo, sta
   return { completedAll: true, activatedSteps: [] };
 }
 
-/**
- * إرسال مستند لمحرك الموافقات المركزي
- */
 const submitDocument = async (companyId, userId, payload, externalClient = null) => {
   const run = async (client) => {
     await setTenantContext(client, companyId, userId);
@@ -356,7 +366,6 @@ const submitDocument = async (companyId, userId, payload, externalClient = null)
       throw new ApiError(400, 'document_type و entity_table و entity_id و title مطلوبة');
     }
 
-    // البحث عن طلب قائم على نفس المستند
     const existingRes = await client.query(
       `SELECT * FROM approval_requests
        WHERE company_id = $1 AND entity_table = $2 AND entity_id = $3
@@ -384,7 +393,6 @@ const submitDocument = async (companyId, userId, payload, externalClient = null)
 
     const matched = pickMatchingWorkflow(workflows, evalContext);
     if (!matched) {
-      // لا يوجد قالب موافقة منطبق → اعتماد مباشر تلقائي
       return { required: false, auto_approved: true, request: null };
     }
 
@@ -473,7 +481,6 @@ const submitDocument = async (companyId, userId, payload, externalClient = null)
       request = ins.rows[0];
     }
 
-    // إنشاء لقطة الخطوات (Snapshot)
     for (const s of steps) {
       const isBeforeResume = existingReq && s.step_order < startOrder;
       const resolved = await resolveStepApprover(client, companyId, s, {
@@ -567,9 +574,6 @@ const submitDocument = async (companyId, userId, payload, externalClient = null)
   return outcome;
 };
 
-/**
- * اتخاذ قرار في طلب موافقة: approve | reject | return_for_edit
- */
 const decide = async (companyId, userId, requestId, { decision, comment = null, step_id = null }, isOwner = false) => {
   if (!['approve', 'reject', 'return_for_edit'].includes(decision)) {
     throw new ApiError(400, 'القرار يجب أن يكون approve أو reject أو return_for_edit');
@@ -591,12 +595,10 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
       throw new ApiError(400, `لا يمكن اتخاذ قرار على طلب في حالة "${request.status}"`);
     }
 
-    // قاعدة منع اعتماد الشخص لطلبه بنفسه
     if (request.requested_by === userId && !request.allow_self_approval && !isOwner) {
       throw new ApiError(403, 'لا يُسمح لمقدم الطلب باعتماد أو مراجعة طلبه بنفسه');
     }
 
-    // جلب الخطوة النشطة التي يملك المستخدم صلاحية البت فيها
     const stepParams = [request.id, request.revision_count, companyId, userId];
     let stepFilter = '';
     if (step_id) {
@@ -616,7 +618,10 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
          AND (
            ars.assigned_user_id = $4
            OR EXISTS (
-             SELECT 1 FROM user_roles ur WHERE ur.user_id = $4 AND ur.role_id = ars.assigned_role_id
+             SELECT 1
+             FROM user_roles ur
+             JOIN roles ro ON ro.id = ur.role_id AND ro.company_id = $3
+             WHERE ur.user_id = $4 AND ur.role_id = ars.assigned_role_id
            )
            OR EXISTS (
              SELECT 1 FROM approval_delegations ad
@@ -626,7 +631,7 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
                AND ad.is_active = TRUE
                AND ad.valid_from <= NOW()
                AND ad.valid_to >= NOW()
-               AND (ad.document_type IS NULL OR ad.document_type = $5)
+               AND (ad.document_type IS NULL OR ad.document_type = $6)
            )
          )
        ORDER BY ars.step_order ASC
@@ -635,7 +640,6 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
       [...stepParams, request.document_type]
     );
 
-    // إذا كان Owner يمكنه الاعتماد/الرفض إدارياً على أول خطوة نشطة إن لم يكن معيناً مباشرة
     let step = stepRes.rows[0] || null;
     if (!step && isOwner) {
       const ownerStepRes = await client.query(
@@ -688,7 +692,6 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
       ]
     );
 
-    // ─── حالة الرفض أو الإعادة للتعديل ───
     if (decision === 'reject' || decision === 'return_for_edit') {
       await client.query(
         `UPDATE approval_request_steps
@@ -721,7 +724,6 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
       return { request: full, outcome: finalReqStatus, nextSteps: [] };
     }
 
-    // ─── حالة الموافقة ───
     if (step.execution_mode === 'parallel' && step.parallel_completion_rule === 'any_one') {
       await client.query(
         `UPDATE approval_request_steps
@@ -742,7 +744,6 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
       }
     }
 
-    // الانتقال إلى مجموعة الخطوة التالية
     const nextActivation = await activateNextStepGroup(
       client,
       companyId,
@@ -784,9 +785,6 @@ const decide = async (companyId, userId, requestId, { decision, comment = null, 
   return result.request;
 };
 
-/**
- * إلغاء طلب موافقة من مقدم الطلب وإعادة المستند لمسودة
- */
 const cancel = async (companyId, userId, requestId, comment = null, isOwner = false) => {
   return withTenantTx(companyId, userId, async (client) => {
     const reqRes = await client.query(

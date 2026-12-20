@@ -11,10 +11,45 @@ const { assertMinSellingPrice } = require('./helpers/pricing');
 const BankAccount = require('../models/BankAccount');
 const BankTransaction = require('../models/BankTransaction');
 const CashRegisterShift = require('../models/CashRegisterShift');
-const { setTenantContext } = require('./treasury/treasuryHelper');
+const { setTenantContext, todayDb } = require('./treasury/treasuryHelper');
 const approvalEngine = require('./approvals/approvalEngineService');
+const { resolveAccount, resolveAccountsByRoles } = require('./accountResolver');
+const { assertBalanced, verifyJournalEntry } = require('./journalHelper');
+
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const STOCK_REF_SALES = 'sales';
+
+function extractAccountId(resolved) {
+  if (!resolved) return null;
+  return typeof resolved === 'string' ? resolved : resolved.id || null;
+}
+
+async function safeRollback(client, tag) {
+  try {
+    await client.query('ROLLBACK');
+  } catch (err) {
+    console.error(`[salesOrderService.${tag}] ROLLBACK failed:`, err.message);
+  }
+}
+
+async function assertPeriodOpen(client, companyId, entryDate) {
+  if (!entryDate) return;
+  const res = await client.query(
+    `SELECT name, status
+     FROM accounting_periods
+     WHERE company_id = $1
+       AND $2::date BETWEEN start_date AND end_date
+     LIMIT 1`,
+    [companyId, entryDate]
+  );
+  const period = res.rows[0];
+  if (period && ['locked', 'closed'].includes(period.status)) {
+    throw new ApiError(
+      400,
+      `الفترة المحاسبية "${period.name}" ${period.status === 'locked' ? 'مقفلة' : 'مغلقة'} — لا يمكن ترحيل قيود فيها`
+    );
+  }
+}
 
 /* ============================================================
  * إنشاء طلب بيع (draft)
@@ -38,7 +73,6 @@ const create = async (companyId, userId, payload) => {
 
   const paymentMethod =
     payload.payment_method || (paymentType !== 'credit' ? 'cash' : null);
-
   if (paymentMethod && !['cash', 'bank', 'cheque'].includes(paymentMethod)) {
     throw new ApiError(400, 'payment_method must be cash, bank, or cheque');
   }
@@ -54,8 +88,11 @@ const create = async (companyId, userId, payload) => {
   }
 
   const client = await pool.connect();
+  let started = false;
   try {
     await client.query('BEGIN');
+    started = true;
+    await setTenantContext(client, companyId, userId);
 
     const number = await NumberingService.next(client, companyId, 'sales_order', {
       prefix: 'SO', pad: 5,
@@ -81,6 +118,18 @@ const create = async (companyId, userId, payload) => {
       );
       if (!proj.rowCount) {
         throw new ApiError(400, 'Project not found or inactive');
+      }
+    }
+
+    const defaultCostCenterId = payload.default_cost_center_id || null;
+    if (defaultCostCenterId) {
+      const costCenter = await client.query(
+        `SELECT id FROM cost_centers
+         WHERE id = $1 AND company_id = $2 AND is_active = TRUE AND is_postable = TRUE`,
+        [defaultCostCenterId, companyId]
+      );
+      if (!costCenter.rowCount) {
+        throw new ApiError(400, 'Cost center not found, inactive, or not postable');
       }
     }
 
@@ -122,34 +171,34 @@ const create = async (companyId, userId, payload) => {
       paidAmount = totals.total;
     } else if (paymentType === 'credit') {
       paidAmount = 0;
-    } else {
-      if (paidAmount <= 0 || paidAmount >= totals.total) {
-        throw new ApiError(
-          400,
-          'paid_amount must be > 0 and < total for partial payment'
-        );
-      }
+    } else if (paidAmount <= 0 || paidAmount >= totals.total) {
+      throw new ApiError(
+        400,
+        'paid_amount must be > 0 and < total for partial payment'
+      );
     }
+
+    const orderDate = payload.order_date || (await todayDb(client));
 
     const orderRes = await client.query(
       `INSERT INTO sales_orders
          (company_id, order_number, customer_id, project_id, order_date, currency_id, exchange_rate,
           subtotal, tax_total, total, status, created_by, warehouse_id, cash_register_id,
           payment_type, payment_method, payment_terms_days, paid_amount, discount_rate,
-      quotation_id)
+          quotation_id, default_cost_center_id)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'draft', $11, $12, $13,
-               $14, $15, $16, $17, $18, $19)
+               $14, $15, $16, $17, $18, $19, $20)
        RETURNING id, order_number, project_id, status, subtotal, tax_total, total,
                  warehouse_id, cash_register_id,
-                 payment_type, payment_method, payment_terms_days, paid_amount, discount_rate, quotation_id`,
+                 payment_type, payment_method, payment_terms_days, paid_amount, discount_rate,
+                 quotation_id, default_cost_center_id`,
       [
         companyId, number, payload.customer_id, orderProjectId,
-        payload.order_date || new Date().toISOString().slice(0, 10),
-        payload.currency_id, exchangeRate,
+        orderDate, payload.currency_id, exchangeRate,
         totals.subtotal, totals.tax_total, totals.total, userId,
         orderWarehouseId, orderCashRegisterId,
         paymentType, paymentMethod, paymentTermsDays, paidAmount, invoiceDiscountRate,
-        payload.quotation_id || null
+        payload.quotation_id || null, defaultCostCenterId
       ]
     );
     const order = orderRes.rows[0];
@@ -172,6 +221,7 @@ const create = async (companyId, userId, payload) => {
     }
 
     await client.query('COMMIT');
+    started = false;
     return {
       ...order,
       items: totals.enrichedItems,
@@ -180,7 +230,7 @@ const create = async (companyId, userId, payload) => {
       cash_register_id: orderCashRegisterId,
     };
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (started) await safeRollback(client, 'create');
     throw err;
   } finally {
     client.release();
@@ -188,12 +238,15 @@ const create = async (companyId, userId, payload) => {
 };
 
 /* ============================================================
- * تأكيد طلب بيع (مرتبط بالصناديق والورديات والحسابات البنكية)
+ * تأكيد طلب بيع (محدث لاستخدام accountResolver)
  * ============================================================ */
 const confirm = async (companyId, userId, orderId, userBranchId = null, bankAccountId = null) => {
   const client = await pool.connect();
+  let started = false;
+  let approvalOutcome = null;
   try {
     await client.query('BEGIN');
+    started = true;
     await setTenantContext(client, companyId, userId);
 
     const orderRes = await client.query(
@@ -202,6 +255,7 @@ const confirm = async (companyId, userId, orderId, userBranchId = null, bankAcco
     );
     const order = orderRes.rows[0];
     if (!order) throw new ApiError(404, 'Sales order not found');
+
     if (['pending_approval', 'returned_for_edit'].includes(order.status)) {
       throw new ApiError(400, 'أمر البيع بانتظار الاعتماد في مركز الموافقات');
     }
@@ -210,9 +264,10 @@ const confirm = async (companyId, userId, orderId, userBranchId = null, bankAcco
     }
 
     if (order.status === 'draft') {
-      const approvalOutcome = await _submitSalesOrderToEngine(client, companyId, userId, order, userBranchId);
+      approvalOutcome = await _submitSalesOrderToEngine(client, companyId, userId, order, userBranchId);
       if (!approvalOutcome.auto_approved) {
         await client.query('COMMIT');
+        started = false;
         await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
         return {
           id: orderId,
@@ -223,7 +278,32 @@ const confirm = async (companyId, userId, orderId, userBranchId = null, bankAcco
       }
     }
 
-    const accounts = await getDefaultAccounts(client, companyId);
+    await assertPeriodOpen(client, companyId, order.order_date);
+
+    const accounts = await resolveAccountsByRoles(client, companyId, [
+      'SALES_REVENUE',
+      'VAT_OUTPUT',
+      'COGS',
+      'INVENTORY',
+    ]);
+
+    const customerAccountId = extractAccountId(
+      await resolveAccount(client, companyId, 'ACCOUNTS_RECEIVABLE', {
+        type: 'customer', id: order.customer_id,
+      })
+    );
+    if (!customerAccountId) {
+      throw new ApiError(400, 'حساب الذمم المدينة (ACCOUNTS_RECEIVABLE) غير مضبوط');
+    }
+
+    let orderCostCenterId = order.default_cost_center_id || null;
+    if (!orderCostCenterId && order.project_id) {
+      const prj = await client.query(
+        `SELECT cost_center_id FROM projects WHERE id = $1 AND company_id = $2`,
+        [order.project_id, companyId]
+      );
+      orderCostCenterId = prj.rows[0]?.cost_center_id || null;
+    }
 
     const itemsRes = await client.query(
       `SELECT soi.*, p.name AS product_name
@@ -232,11 +312,8 @@ const confirm = async (companyId, userId, orderId, userBranchId = null, bankAcco
        WHERE soi.order_id = $1`,
       [orderId]
     );
-    if (!itemsRes.rowCount) throw new ApiError(400, 'Order has no items');
 
-    const exchange = await currencyUtil.toBase(companyId, 1, order.currency_id, order.order_date);
-    const rate = Number(order.exchange_rate) > 0 ? Number(order.exchange_rate) : Number(exchange.rate);
-
+    const rate = Number(order.exchange_rate) > 0 ? Number(order.exchange_rate) : 1;
     const totalBase    = round2(Number(order.total) * rate);
     const subtotalBase = round2(Number(order.subtotal) * rate);
     const taxBase      = round2(Number(order.tax_total) * rate);
@@ -244,17 +321,14 @@ const confirm = async (companyId, userId, orderId, userBranchId = null, bankAcco
 
     const rawPaid = order.payment_type === 'cash'
       ? Number(order.total)
-      : order.payment_type === 'credit'
-        ? 0
-        : Number(order.paid_amount || 0);
-
+      : (order.payment_type === 'credit' ? 0 : Number(order.paid_amount || 0));
     const paidBase = round2(rawPaid * rate);
     const remainingBase = round2(totalBase - paidBase);
 
+    let collectionAccount = null;
     let resolvedRegister = null;
     let resolvedBank = null;
     let resolvedShiftId = null;
-    let collectionAccountId = null;
 
     if (paidBase > 0) {
       const method = order.payment_method || 'cash';
@@ -266,94 +340,93 @@ const confirm = async (companyId, userId, orderId, userBranchId = null, bankAcco
         const { register } = await CashRegister.lockAndGetBalance(client, companyId, resolvedRegister.id);
         const openShift = await CashRegisterShift.findOpenByRegister(client, companyId, register.id);
         if (register.require_shift && !openShift) {
-          throw new ApiError(400, `يجب فتح وردية على الصندوق "${register.name}" قبل تأكيد طلب البيع النقدي`);
+          throw new ApiError(400, `يجب فتح وردية على الصندوق "${register.name}"`);
         }
         resolvedShiftId = openShift?.id || null;
-        collectionAccountId = register.account_id;
+        collectionAccount = register.account_id;
       } else {
-        let targetBankId = bankAccountId;
-        if (!targetBankId) {
-          const defBank = await client.query(
-            `SELECT id FROM bank_accounts WHERE company_id = $1 AND is_active = TRUE
-             ORDER BY is_default DESC, created_at ASC LIMIT 1`,
-            [companyId]
-          );
-          if (defBank.rowCount) targetBankId = defBank.rows[0].id;
-        }
-        if (targetBankId) {
-          const { account } = await BankAccount.lockAndGetBalance(client, companyId, targetBankId);
+        collectionAccount = extractAccountId(await resolveAccount(client, companyId, 'BANK_DEFAULT'));
+        if (bankAccountId) {
+          const { account } = await BankAccount.lockAndGetBalance(client, companyId, bankAccountId);
           resolvedBank = account;
-          collectionAccountId = account.account_id;
-        } else {
-          if (!accounts.bank) throw new ApiError(500, 'Required bank account (1112) not found or inactive');
-          collectionAccountId = accounts.bank;
+          collectionAccount = account.account_id;
+        }
+        if (!collectionAccount) {
+          throw new ApiError(400, 'حساب البنك الافتراضي (BANK_DEFAULT) غير مضبوط');
         }
       }
     }
 
-    for (const item of itemsRes.rows) {
-      if (item.unit_id && Number(item.net_unit_price) > 0) {
-        await assertMinSellingPrice(client, {
-          productId: item.product_id,
-          unitId: item.unit_id,
-          sellingPrice: Number(item.net_unit_price),
-        });
-      }
-    }
-
-    const orderWarehouseId = order.warehouse_id || null;
     let totalCogs = 0;
-
     for (const item of itemsRes.rows) {
       const baseQty = Number(item.quantity) * Number(item.conversion_factor || 1);
-      if (baseQty <= 0) throw new ApiError(400, `Invalid quantity for item ${item.id}`);
-
       const consumed = await consumeStock(
-        client, companyId, item.product_id, baseQty, item.batch_id || null, orderWarehouseId
+        client, companyId, item.product_id, baseQty, item.batch_id || null, order.warehouse_id
       );
       totalCogs += consumed.cogs;
 
       await client.query(
         `INSERT INTO stock_movements
-           (company_id, warehouse_id, batch_id, movement_type, quantity, unit_cost,
-            reference_type, reference_id, movement_date, created_by)
-         SELECT $1, b.warehouse_id, b.id, 'out', $2, b.cost_price, $3, $4, $5, $6
-         FROM product_batches b WHERE b.id = $7`,
-        [companyId, baseQty, STOCK_REF_SALES, orderId, order.order_date, userId, consumed.batchId]
+           (company_id, warehouse_id, batch_id, movement_type, quantity, unit_cost, reference_type, reference_id, created_by)
+         SELECT $1, b.warehouse_id, b.id, 'out', $2, b.cost_price, $3, $4, $5
+         FROM product_batches b WHERE b.id = $6`,
+        [companyId, baseQty, STOCK_REF_SALES, orderId, userId, consumed.batchId]
       );
     }
 
     const lines = [];
     if (paidBase > 0) {
       lines.push({
-        account_id: collectionAccountId,
+        account_id: collectionAccount,
         debit: paidBase,
         credit: 0,
-        description: resolvedRegister
-          ? `مبيعات نقدية - ${resolvedRegister.name} (${order.order_number})`
-          : resolvedBank
-            ? `تحصيل مبيعات - ${resolvedBank.account_name} (${order.order_number})`
-            : `تحصيل مبيعات (${order.order_number})`,
+        description: `تحصيل مبيعات ${order.order_number}`,
       });
     }
     if (remainingBase > 0) {
       lines.push({
-        account_id: accounts.receivable,
+        account_id: customerAccountId,
         debit: remainingBase,
         credit: 0,
         description: `ذمم مبيعات ${order.order_number}`,
       });
     }
-
-    const netRevenueBase = round2(subtotalBase - discountBase);
-    lines.push({ account_id: accounts.revenue, credit: netRevenueBase, debit: 0, description: 'إيراد مبيعات' });
-    if (taxBase > 0) lines.push({ account_id: accounts.vat, credit: taxBase, debit: 0, description: 'ضريبة القيمة المضافة' });
+    lines.push({
+      account_id: accounts.SALES_REVENUE,
+      cost_center_id: orderCostCenterId,
+      credit: round2(subtotalBase - discountBase),
+      debit: 0,
+      description: 'إيراد مبيعات',
+    });
+    if (taxBase > 0) {
+      lines.push({
+        account_id: accounts.VAT_OUTPUT,
+        cost_center_id: orderCostCenterId,
+        credit: taxBase,
+        debit: 0,
+        description: 'ضريبة مخرجات',
+      });
+    }
     if (totalCogs > 0) {
       lines.push(
-        { account_id: accounts.cogs, debit: round2(totalCogs), credit: 0, description: 'تكلفة المبيعات' },
-        { account_id: accounts.inventory, credit: round2(totalCogs), debit: 0, description: 'خصم مخزون' }
+        {
+          account_id: accounts.COGS,
+          cost_center_id: orderCostCenterId,
+          debit: round2(totalCogs),
+          credit: 0,
+          description: 'تكلفة المبيعات',
+        },
+        {
+          account_id: accounts.INVENTORY,
+          cost_center_id: orderCostCenterId,
+          credit: round2(totalCogs),
+          debit: 0,
+          description: 'إخراج مخزون',
+        }
       );
     }
+
+    assertBalanced(lines, 'في تأكيد طلب البيع');
 
     const entry = await JournalEntry.create(client, companyId, {
       entry_date: order.order_date,
@@ -364,79 +437,59 @@ const confirm = async (companyId, userId, orderId, userBranchId = null, bankAcco
       created_by: userId,
       lines,
     });
+    await verifyJournalEntry(client, entry.id, 'في تأكيد طلب البيع');
     await JournalEntry.post(client, companyId, entry.id, userId);
 
-    if (rawPaid > 0) {
-      const voucherNumber = await NumberingService.next(client, companyId, 'payment_receipt', {
-        prefix: 'REC-', pad: 5,
-      });
-
-      const createdPayment = await Payment.create(client, companyId, {
-        customer_id: order.customer_id,
-        cash_register_id: resolvedRegister ? resolvedRegister.id : null,
-        bank_account_id: resolvedBank ? resolvedBank.id : null,
-        cash_register_shift_id: resolvedShiftId,
-        counter_account_id: accounts.revenue,
-        payment_type: 'receive',
+    let bankTransactionId = null;
+    if (resolvedBank && rawPaid > 0) {
+      const txNum = await NumberingService.next(client, companyId, 'bank_transaction', { prefix: 'BNK-', pad: 5 });
+      const btx = await BankTransaction.create(client, companyId, {
+        bank_account_id: resolvedBank.id,
+        transaction_number: txNum,
+        transaction_date: order.order_date,
+        transaction_type: 'receipt',
+        direction: 'in',
         amount: rawPaid,
         currency_id: order.currency_id,
         exchange_rate: rate,
-        payment_date: order.order_date,
-        method: order.payment_method || 'cash',
-        reference: order.order_number,
-        voucher_number: voucherNumber,
-        description: `تحصيل طلب بيع ${order.order_number}`,
-        status: 'confirmed',
+        counter_account_id: customerAccountId,
+        source_type: 'sales_order',
+        source_id: orderId,
+        movement_stage: 'cleared',
+        reference_number: order.order_number,
         journal_entry_id: entry.id,
+        status: 'posted',
+        description: `تحصيل طلب بيع ${order.order_number}`,
         created_by: userId,
-        confirmed_by: userId,
+        posted_by: userId,
       });
-
-      if (resolvedBank) {
-        const txNum = await NumberingService.next(client, companyId, 'bank_transaction', { prefix: 'BNK-', pad: 5 });
-        const bat = await BankTransaction.create(client, companyId, {
-          bank_account_id: resolvedBank.id,
-          transaction_number: txNum,
-          transaction_date: order.order_date,
-          transaction_type: 'receipt',
-          direction: 'in',
-          amount: rawPaid,
-          currency_id: order.currency_id,
-          exchange_rate: rate,
-          counter_account_id: accounts.revenue,
-          source_type: 'payment',
-          source_id: createdPayment.id,
-          movement_stage: 'cleared',
-          reference_number: order.order_number,
-          journal_entry_id: entry.id,
-          status: 'posted',
-          description: `تحصيل طلب بيع ${order.order_number}`,
-          created_by: userId,
-          posted_by: userId,
-        });
-        await client.query(`UPDATE payments SET bank_transaction_id = $1 WHERE id = $2`, [bat.id, createdPayment.id]);
-      }
+      bankTransactionId = btx.id;
     }
 
-    const finalRegisterId = resolvedRegister ? resolvedRegister.id : order.cash_register_id;
     await client.query(
       `UPDATE sales_orders
-       SET status = 'confirmed', journal_entry_id = $1, cash_register_id = $2, paid_amount = $3
-       WHERE id = $4`,
-      [entry.id, finalRegisterId, rawPaid, orderId]
+       SET status = 'confirmed',
+           journal_entry_id = $1,
+           paid_amount = $2,
+           cash_register_id = COALESCE($3, cash_register_id)
+       WHERE id = $4 AND company_id = $5`,
+      [entry.id, rawPaid, resolvedRegister?.id || null, orderId, companyId]
     );
 
     await client.query('COMMIT');
+    started = false;
+    if (approvalOutcome) {
+      await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
+    }
     return {
       id: orderId,
       status: 'confirmed',
       journal_entry_id: entry.id,
-      cash_register_id: finalRegisterId,
-      bank_account_id: resolvedBank?.id || null,
-      total_cogs: round2(totalCogs),
+      bank_transaction_id: bankTransactionId,
+      cash_register_shift_id: resolvedShiftId,
     };
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (started) await safeRollback(client, 'confirm');
     throw err;
   } finally {
     client.release();
@@ -448,8 +501,10 @@ const confirm = async (companyId, userId, orderId, userBranchId = null, bankAcco
  * ============================================================ */
 const cancel = async (companyId, userId, orderId) => {
   const client = await pool.connect();
+  let started = false;
   try {
     await client.query('BEGIN');
+    started = true;
     await setTenantContext(client, companyId, userId);
 
     const orderRes = await client.query(
@@ -461,26 +516,28 @@ const cancel = async (companyId, userId, orderId) => {
     if (!['draft', 'pending_approval', 'returned_for_edit', 'approved', 'confirmed'].includes(order.status)) {
       throw new ApiError(400, 'Order cannot be cancelled');
     }
+
+    const cancelDate = await todayDb(client);
+
     if (order.approval_request_id) {
       await client.query(
-        `UPDATE approval_request_steps SET status = 'cancelled', is_active_step = FALSE
-         WHERE request_id = $1 AND status IN ('pending', 'waiting')`,
+        `UPDATE approval_request_steps SET status = 'cancelled', is_active_step = FALSE WHERE request_id = $1 AND status IN ('pending', 'waiting')`,
         [order.approval_request_id]
       );
       await client.query(
-        `UPDATE approval_requests SET status = 'cancelled', final_decision_by = $1, final_decision_at = NOW()
-         WHERE id = $2 AND status IN ('pending', 'returned_for_edit')`,
+        `UPDATE approval_requests SET status = 'cancelled', final_decision_by = $1, final_decision_at = NOW() WHERE id = $2 AND status IN ('pending', 'returned_for_edit')`,
         [userId, order.approval_request_id]
       );
     }
 
     if (order.status === 'confirmed') {
+      await assertPeriodOpen(client, companyId, cancelDate);
+
       const linkedPayments = await client.query(
-        `SELECT * FROM payments
-         WHERE company_id = $1 AND reference = $2 AND status = 'confirmed'
-         FOR UPDATE`,
+        `SELECT * FROM payments WHERE company_id = $1 AND reference = $2 AND status = 'confirmed' FOR UPDATE`,
         [companyId, order.order_number]
       );
+
       for (const p of linkedPayments.rows) {
         const amtBase = round2(Number(p.amount) * Number(p.exchange_rate || 1));
         if (p.cash_register_id) {
@@ -497,10 +554,7 @@ const cancel = async (companyId, userId, orderId) => {
       }
 
       const movements = await client.query(
-        `SELECT sm.batch_id, SUM(sm.quantity)::numeric AS total_qty
-         FROM stock_movements sm
-         WHERE sm.reference_type = $1 AND sm.reference_id = $2
-         GROUP BY sm.batch_id`,
+        `SELECT sm.batch_id, SUM(sm.quantity)::numeric AS total_qty FROM stock_movements sm WHERE sm.reference_type = $1 AND sm.reference_id = $2 GROUP BY sm.batch_id`,
         [STOCK_REF_SALES, orderId]
       );
 
@@ -513,32 +567,28 @@ const cancel = async (companyId, userId, orderId) => {
         if (!upd.rowCount) {
           throw new ApiError(500, `Batch ${mv.batch_id} not found during order cancel — data inconsistency`);
         }
-      }
 
-      for (const mv of movements.rows) {
-        if (!mv.batch_id) continue;
         await client.query(
-          `INSERT INTO stock_movements
-             (company_id, warehouse_id, batch_id, movement_type, quantity, unit_cost,
-              reference_type, reference_id, movement_date, created_by)
-           SELECT $1, b.warehouse_id, b.id, 'in', $2, b.cost_price,
-                  'adjustment', $3, CURRENT_DATE, $4
-           FROM product_batches b WHERE b.id = $5`,
-          [companyId, mv.total_qty, orderId, userId, mv.batch_id]
+          `INSERT INTO stock_movements (company_id, warehouse_id, batch_id, movement_type, quantity, unit_cost, reference_type, reference_id, movement_date, created_by)
+           SELECT $1, b.warehouse_id, b.id, 'in', $2, b.cost_price, 'adjustment', $3, $4, $5
+           FROM product_batches b WHERE b.id = $6`,
+          [companyId, mv.total_qty, orderId, cancelDate, userId, mv.batch_id]
         );
       }
 
       if (order.journal_entry_id) {
         const original = await JournalEntry.findById(companyId, order.journal_entry_id, client);
-        if (original && original.lines) {
+        if (original?.lines?.length) {
           const reversedLines = original.lines.map((l) => ({
             account_id: l.account_id,
-            debit: Number(l.credit),
-            credit: Number(l.debit),
+            cost_center_id: l.cost_center_id || null,
+            debit: round2(Math.max(0, Number(l.credit) || 0)),
+            credit: round2(Math.max(0, Number(l.debit) || 0)),
             description: `إلغاء: ${l.description || ''}`,
           }));
+          assertBalanced(reversedLines, 'في عكس قيد أمر البيع');
           const reverse = await JournalEntry.create(client, companyId, {
-            entry_date: new Date().toISOString().slice(0, 10),
+            entry_date: cancelDate,
             project_id: order.project_id || null,
             description: `إلغاء أمر بيع ${order.order_number}`,
             source_type: 'adjustment',
@@ -546,58 +596,63 @@ const cancel = async (companyId, userId, orderId) => {
             created_by: userId,
             lines: reversedLines,
           });
+          await verifyJournalEntry(client, reverse.id, 'في عكس قيد أمر البيع');
           await JournalEntry.post(client, companyId, reverse.id, userId);
         }
       }
 
-      for (const p of linkedPayments.rows) {
-        if (p.bank_transaction_id) {
-          const btxRes = await client.query(
-            `SELECT * FROM bank_account_transactions WHERE id = $1 AND company_id = $2`,
-            [p.bank_transaction_id, companyId]
-          );
-          if (btxRes.rowCount && btxRes.rows[0].movement_stage !== 'reversed') {
-            const btx = btxRes.rows[0];
-            const revNum = await NumberingService.next(client, companyId, 'bank_transaction', { prefix: 'BNK-', pad: 5 });
-            await BankTransaction.create(client, companyId, {
-              bank_account_id: btx.bank_account_id,
-              transaction_number: revNum,
-              transaction_date: new Date().toISOString().slice(0, 10),
-              transaction_type: 'adjustment',
-              direction: btx.direction === 'in' ? 'out' : 'in',
-              amount: btx.amount,
-              currency_id: btx.currency_id,
-              exchange_rate: btx.exchange_rate,
-              counter_account_id: btx.counter_account_id,
-              source_type: 'payment',
-              source_id: p.id,
-              movement_stage: 'reversed',
-              reversal_of_id: btx.id,
-              status: 'posted',
-              description: `عكس حركة إلغاء طلب بيع ${order.order_number}`,
-              created_by: userId,
-              posted_by: userId,
-            });
-            await client.query(
-              `UPDATE bank_account_transactions SET movement_stage = 'reversed', cancelled_by = $1, cancelled_at = NOW() WHERE id = $2`,
-              [userId, btx.id]
-            );
-          }
-        }
+      const btxs = await client.query(
+        `SELECT * FROM bank_account_transactions
+         WHERE company_id = $1 AND status = 'posted' AND movement_stage <> 'reversed'
+           AND ((source_type = 'sales_order' AND source_id = $2)
+             OR (cardinality($3::uuid[]) > 0 AND source_type = 'payment' AND source_id = ANY($3::uuid[])))`,
+        [companyId, orderId, linkedPayments.rows.map((p) => p.id)]
+      );
+      for (const btx of btxs.rows) {
+        const revNum = await NumberingService.next(client, companyId, 'bank_transaction', { prefix: 'BNK-', pad: 5 });
+        await BankTransaction.create(client, companyId, {
+          bank_account_id: btx.bank_account_id,
+          transaction_number: revNum,
+          transaction_date: cancelDate,
+          transaction_type: 'adjustment',
+          direction: btx.direction === 'in' ? 'out' : 'in',
+          amount: btx.amount,
+          currency_id: btx.currency_id,
+          exchange_rate: btx.exchange_rate,
+          counter_account_id: btx.counter_account_id,
+          source_type: 'sales_order',
+          source_id: orderId,
+          movement_stage: 'reversed',
+          reversal_of_id: btx.id,
+          status: 'posted',
+          description: `عكس حركة إلغاء طلب بيع ${order.order_number}`,
+          created_by: userId,
+          posted_by: userId,
+        });
         await client.query(
-          `UPDATE payments SET status = 'cancelled', cancelled_by = $1, cancelled_at = NOW(), cancel_reason = 'إلغاء طلب بيع'
-           WHERE id = $2`,
+          `UPDATE bank_account_transactions SET movement_stage = 'reversed', cancelled_by = $1, cancelled_at = NOW() WHERE id = $2`,
+          [userId, btx.id]
+        );
+      }
+
+      for (const p of linkedPayments.rows) {
+        await client.query(
+          `UPDATE payments SET status = 'cancelled', cancelled_by = $1, cancelled_at = NOW(), cancel_reason = 'إلغاء طلب بيع' WHERE id = $2`,
           [userId, p.id]
         );
       }
     }
 
-    await client.query(`UPDATE sales_orders SET status = 'cancelled' WHERE id = $1`, [orderId]);
+    await client.query(
+      `UPDATE sales_orders SET status = 'cancelled' WHERE id = $1 AND company_id = $2`,
+      [orderId, companyId]
+    );
 
     await client.query('COMMIT');
+    started = false;
     return { id: orderId, status: 'cancelled' };
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (started) await safeRollback(client, 'cancel');
     throw err;
   } finally {
     client.release();
@@ -688,7 +743,6 @@ async function calculateTotals(client, companyId, items, invoiceDiscountRate = 0
 
   const discountAmount = subtotal * (invoiceDiscountRate / 100);
   const netAfterDiscount = subtotal - discountAmount;
-
   return {
     subtotal: round2(subtotal),
     discount_amount: round2(discountAmount),
@@ -721,38 +775,13 @@ async function consumeStock(
   let params;
 
   if (preferredBatchId) {
-    query = `
-      SELECT id, quantity, cost_price
-      FROM product_batches
-      WHERE id = $1 AND product_id = $2 AND company_id = $3
-        AND quantity > 0
-        AND (expiry_date IS NULL OR expiry_date > CURRENT_DATE)
-      FOR UPDATE
-    `;
+    query = `SELECT id, quantity, cost_price FROM product_batches WHERE id = $1 AND product_id = $2 AND company_id = $3 AND quantity > 0 AND (expiry_date IS NULL OR expiry_date > CURRENT_DATE) FOR UPDATE`;
     params = [preferredBatchId, productId, companyId];
   } else if (warehouseId) {
-    query = `
-      SELECT id, quantity, cost_price
-      FROM product_batches
-      WHERE product_id = $1
-        AND company_id = $2
-        AND warehouse_id = $3
-        AND quantity > 0
-        AND (expiry_date IS NULL OR expiry_date > CURRENT_DATE)
-      ORDER BY expiry_date ASC NULLS LAST, created_at ASC
-      FOR UPDATE
-    `;
+    query = `SELECT id, quantity, cost_price FROM product_batches WHERE product_id = $1 AND company_id = $2 AND warehouse_id = $3 AND quantity > 0 AND (expiry_date IS NULL OR expiry_date > CURRENT_DATE) ORDER BY expiry_date ASC NULLS LAST, created_at ASC FOR UPDATE`;
     params = [productId, companyId, warehouseId];
   } else {
-    query = `
-      SELECT id, quantity, cost_price
-      FROM product_batches
-      WHERE product_id = $1 AND company_id = $2
-        AND quantity > 0
-        AND (expiry_date IS NULL OR expiry_date > CURRENT_DATE)
-      ORDER BY expiry_date ASC NULLS LAST, created_at ASC
-      FOR UPDATE
-    `;
+    query = `SELECT id, quantity, cost_price FROM product_batches WHERE product_id = $1 AND company_id = $2 AND quantity > 0 AND (expiry_date IS NULL OR expiry_date > CURRENT_DATE) ORDER BY expiry_date ASC NULLS LAST, created_at ASC FOR UPDATE`;
     params = [productId, companyId];
   }
 
@@ -771,7 +800,6 @@ async function consumeStock(
 
   for (const batch of batches.rows) {
     if (remaining <= 0) break;
-
     const available = Number(batch.quantity);
     const take = Math.min(available, remaining);
     if (take <= 0) continue;
@@ -802,44 +830,16 @@ async function consumeStock(
 }
 
 /* ============================================================
- * جلب الحسابات الافتراضية
+ * جلب الحسابات الافتراضية عبر قاموس الأدوار المحاسبية
  * ============================================================ */
 async function getDefaultAccounts(client, companyId) {
-  const requiredCodes = {
-    receivable: '112',
-    revenue: '411',
-    vat: '213',
-    cogs: '511',
-    inventory: '113',
-  };
-  const optionalCodes = {
-    bank: '1112',
-  };
-
-  const allCodes = [...Object.values(requiredCodes), ...Object.values(optionalCodes)];
-
-  const r = await client.query(
-    `SELECT code, id FROM chart_of_accounts
-     WHERE company_id = $1 AND code = ANY($2::text[]) AND is_active = TRUE`,
-    [companyId, allCodes]
-  );
-
-  const map = {};
-  for (const row of r.rows) {
-    const reqKey = Object.keys(requiredCodes).find((k) => requiredCodes[k] === row.code);
-    if (reqKey) map[reqKey] = row.id;
-
-    const optKey = Object.keys(optionalCodes).find((k) => optionalCodes[k] === row.code);
-    if (optKey) map[optKey] = row.id;
-  }
-
-  for (const [key, code] of Object.entries(requiredCodes)) {
-    if (!map[key]) {
-      throw new ApiError(500, `Required account ${code} (${key}) not found or inactive`);
-    }
-  }
-
-  return map;
+  return resolveAccountsByRoles(client, companyId, [
+    'ACCOUNTS_RECEIVABLE',
+    'SALES_REVENUE',
+    'VAT_OUTPUT',
+    'COGS',
+    'INVENTORY',
+  ]);
 }
 
 async function _submitSalesOrderToEngine(client, companyId, userId, order, userBranchId = null) {
@@ -900,14 +900,17 @@ async function _submitSalesOrderToEngine(client, companyId, userId, order, userB
       [order.id, companyId]
     );
   }
+
   return outcome;
 }
 
 const submit = async (companyId, userId, orderId, userBranchId = null) => {
   const client = await pool.connect();
+  let started = false;
   let approvalOutcome = null;
   try {
     await client.query('BEGIN');
+    started = true;
     await setTenantContext(client, companyId, userId);
 
     const r = await client.query(
@@ -916,26 +919,28 @@ const submit = async (companyId, userId, orderId, userBranchId = null) => {
     );
     if (!r.rowCount) throw new ApiError(404, 'Sales order not found');
     const order = r.rows[0];
-
     if (!['draft', 'returned_for_edit'].includes(order.status)) {
       throw new ApiError(400, `لا يمكن إرسال أمر بيع في حالة "${order.status}"`);
     }
 
     approvalOutcome = await _submitSalesOrderToEngine(client, companyId, userId, order, userBranchId);
+
     const updated = await client.query(
       `SELECT id, order_number, status, approval_request_id FROM sales_orders WHERE id = $1`,
       [orderId]
     );
 
     await client.query('COMMIT');
+    started = false;
     await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
+
     return {
       ...updated.rows[0],
       auto_approved: approvalOutcome.auto_approved,
       approval_request: approvalOutcome.request,
     };
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (started) await safeRollback(client, 'submit');
     throw err;
   } finally {
     client.release();

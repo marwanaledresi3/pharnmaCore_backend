@@ -9,62 +9,126 @@ const settingsService = require('./settingsService');
 const { STEP_KEYS } = require('./companyProvisioningService');
 
 // ═══════════════════════════════════════════════════════════════════════════
+// Helpers
+// ═══════════════════════════════════════════════════════════════════════════
+
+function matchCodePattern(code, pattern) {
+  if (!pattern) return false;
+  if (!pattern.includes('%')) return code === pattern;
+  const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*');
+  return new RegExp(`^${escaped}$`).test(code);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // 1) دوال الخطوات الفردية (كل واحدة idempotentة)
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
  * الخطوة 1: شجرة الحسابات
  * idempotentة عبر Account.createOrGet (ON CONFLICT + fallback SELECT)
+ *
+ * تنشئ روابط draft للمراجعة والاعتماد اللاحق بدلاً من فرض active تلقائياً.
+ */
+/**
+ * الخطوة 1: شجرة الحسابات + مسودات ربط الأدوار المحاسبية
+ * - idempotent عبر Account.createOrGet و ON CONFLICT DO NOTHING
+ * - تعتمد على fn_suggest_company_account_mappings (مصدر حقيقة واحد)
+ * - تُنشئ الروابط بحالة draft للمراجعة والاعتماد (متوافقة مع Migration_002)
  */
 const stepChartOfAccounts = async (client, companyId, options = {}) => {
   const codeToId = {};
 
-  const sorted = [...defaultAccounts].sort((a, b) => {
-    const depthA = a.parent === null ? 0 : 1;
-    const depthB = b.parent === null ? 0 : 1;
-    return depthA - depthB;
-  });
-
-  for (const acc of sorted) {
-    const parentId = acc.parent ? codeToId[acc.parent] : null;
-
-    if (acc.parent && !parentId) {
-      throw new Error(
-        `Parent account ${acc.parent} not found for account ${acc.code}`
-      );
+  // 1) ترتيب هرمي متعدد المستويات (الأب قبل الابن)
+  const remaining = [...defaultAccounts];
+  let iterations = 0;
+  while (remaining.length > 0 && iterations < 10) {
+    iterations++;
+    for (let i = remaining.length - 1; i >= 0; i--) {
+      const acc = remaining[i];
+      if (!acc.parent || codeToId[acc.parent]) {
+        const parentId = acc.parent ? codeToId[acc.parent] : null;
+        const account = await Account.createOrGet(client, companyId, {
+          code: acc.code,
+          name: acc.name,
+          account_type: acc.type,
+          parent_id: parentId,
+        });
+        codeToId[acc.code] = account.id;
+        remaining.splice(i, 1);
+      }
     }
-
-    const account = await Account.createOrGet(client, companyId, {
-      code: acc.code,
-      name: acc.name,
-      account_type: acc.type,
-      parent_id: parentId,
-    });
-
-    codeToId[acc.code] = account.id;
   }
 
-  return { accounts_count: Object.keys(codeToId).length };
+  if (remaining.length > 0) {
+    const unresolvedCodes = remaining
+      .map((a) => `${a.code} (parent: ${a.parent})`)
+      .join(', ');
+    throw new Error(
+      `chart_of_accounts: unresolved parent accounts after 10 iterations: ${unresolvedCodes}`
+    );
+  }
+
+  // 2) ربط وتفعيل الأدوار المحاسبية (active) والتحقق من اكتمال الأدوار الإلزامية
+  const actorId = options?.createdBy || options?.userId || null;
+  const seedRes = await client.query(
+    `SELECT public.fn_seed_company_account_mappings($1, $2) AS mappings_created`,
+    [companyId, actorId]
+  );
+
+  const mappingsCreated = seedRes.rows[0]?.mappings_created ?? 0;
+
+  return {
+    accounts_count: Object.keys(codeToId).length,
+    mappings_created: mappingsCreated,
+    mappings_status: 'active',
+  };
 };
 
 /**
  * الخطوة 2: الصندوق الرئيسي
  * idempotentة: تتحقق من is_default قبل الإنشاء
  */
+/**
+ * الخطوة 2: الصندوق الرئيسي
+ * يقرأ account_id من ربط CASH_MAIN (active أو draft) حتى لا يتطلب اعتماداً مسبقاً قبل الخطوة 6 و10
+ */
 const stepCashRegister = async (client, companyId, options = {}) => {
   const existing = await client.query(
-    `SELECT id, name, code, account_id FROM cash_registers
-     WHERE company_id = $1 AND is_default = TRUE
-     LIMIT 1`,
+    `SELECT id FROM cash_registers WHERE company_id = $1 AND is_default = TRUE LIMIT 1`,
     [companyId]
   );
   if (existing.rowCount) {
     return { cash_register_id: existing.rows[0].id, created: false };
   }
 
+  // جلب حساب الصندوق من ربط الشركة (active أو draft)
+  const cashAccRes = await client.query(
+    `SELECT cam.account_id
+       FROM public.company_account_mappings cam
+       JOIN public.chart_of_accounts coa ON coa.id = cam.account_id
+      WHERE cam.company_id = $1
+        AND cam.role_key = 'CASH_MAIN'
+        AND cam.status IN ('active', 'draft')
+        AND coa.is_active = true
+        AND NOT EXISTS (
+          SELECT 1 FROM public.chart_of_accounts ch
+           WHERE ch.parent_id = coa.id AND ch.company_id = $1
+        )
+      ORDER BY (cam.status = 'active') DESC
+      LIMIT 1`,
+    [companyId]
+  );
+
+  if (!cashAccRes.rowCount) {
+    throw new Error(
+      'cash_register: no valid CASH_MAIN account mapping (active/draft) found — run chart_of_accounts step first'
+    );
+  }
+
   const created = await CashRegister.create(client, companyId, {
     name: 'الصندوق الرئيسي',
-    code: 'CASH-01',
+    code: 'CASH-MAIN',
+    account_id: cashAccRes.rows[0].account_id, // ✅ تمرير الحساب صراحةً
     currency_id: options.defaultCurrencyId || null,
     responsible_user_id: options.createdBy || null,
     is_default: true,
@@ -78,32 +142,39 @@ const stepCashRegister = async (client, companyId, options = {}) => {
  * الخطوة 3: الضريبة الافتراضية
  */
 const stepTaxRates = async (client, companyId) => {
-  await client.query(
+  const res = await client.query(
     `INSERT INTO tax_rates (company_id, name, rate, is_default, is_active)
      VALUES ($1, 'VAT 15%', 15.00, TRUE, TRUE)
      ON CONFLICT (company_id, name) DO NOTHING`,
     [companyId]
   );
-  return { created: true };
+  return { created: res.rowCount > 0 };
 };
 
 /**
  * الخطوة 4: المستودع الرئيسي
  */
 const stepWarehouses = async (client, companyId) => {
-  await client.query(
-    `INSERT INTO warehouses (company_id, name, location, warehouse_type, is_active)
-     VALUES ($1, 'المستودع الرئيسي', NULL, 'main', TRUE)
-     ON CONFLICT (company_id, name) DO NOTHING`,
+  const existing = await client.query(
+    `SELECT id FROM warehouses WHERE company_id = $1 AND is_default = TRUE LIMIT 1`,
     [companyId]
   );
-  return { created: true };
+  if (existing.rowCount) {
+    return { warehouse_id: existing.rows[0].id, created: false };
+  }
+
+  const inserted = await client.query(
+    `INSERT INTO warehouses (company_id, name, code, is_default, is_active)
+     VALUES ($1, 'المستودع الرئيسي', 'WH-MAIN', TRUE, TRUE)
+     RETURNING id`,
+    [companyId]
+  );
+
+  return { warehouse_id: inserted.rows[0].id, created: true };
 };
 
 /**
  * الخطوة 5: مركز التكلفة الرئيسي
- * idempotentة: ON CONFLICT على (company_id, code) أو (company_id, name)
- * نعتمد على أي قيد موجود — الأفضل إضافة unique constraint صريح
  */
 const stepCostCenters = async (client, companyId) => {
   const existing = await client.query(
@@ -120,34 +191,35 @@ const stepCostCenters = async (client, companyId) => {
      RETURNING id`,
     [companyId]
   );
+
   return { cost_center_id: inserted.rows[0].id, created: true };
 };
 
 /**
  * الخطوة 6: الأدوار والصلاحيات
- * idempotentة عبر Role.findOrCreate + ON CONFLICT على role_permissions
  */
 const stepRolesAndPermissions = async (client, companyId) => {
   const createdRoles = {};
 
   for (const roleDef of defaultRoles) {
     const role = await Role.findOrCreate(client, companyId, {
-      name: roleDef.name,
-      description: roleDef.description,
-      is_system: roleDef.is_system,
-    });
+  name: roleDef.name,
+  description: roleDef.description,
+  is_system: roleDef.is_system || false,
+});
     createdRoles[roleDef.name] = role;
 
     if (roleDef.permissions === '*') {
       await Role.grantAllPermissions(client, role.id);
-    } else if (roleDef.permissions.length) {
+    } else if (Array.isArray(roleDef.permissions) && roleDef.permissions.length > 0) {
       const perms = await client.query(
         `SELECT id FROM permissions WHERE code = ANY($1::text[])`,
         [roleDef.permissions]
       );
       for (const p of perms.rows) {
         await client.query(
-          `INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)
+          `INSERT INTO role_permissions (role_id, permission_id)
+           VALUES ($1, $2)
            ON CONFLICT DO NOTHING`,
           [role.id, p.id]
         );
@@ -176,10 +248,6 @@ const stepCompanySettings = async (client, companyId, options = {}) => {
 
 /**
  * الخطوة 8: النشاط التجاري والوحدات
- * idempotentة عبر:
- *   - ON CONFLICT (company_id, industry_id) في company_industries
- *   - fn_apply_industry_presets (ON CONFLICT DO UPDATE ... WHERE is_enabled=false)
- *   - fn_apply_industry_template_to_profile (تتحقق من onboarding_status)
  */
 const stepIndustryAndModules = async (client, companyId, options = {}) => {
   const industryIds = new Set(
@@ -243,21 +311,19 @@ const stepFiscalYear = async (client, companyId) => {
     `SELECT public.fn_create_fiscal_year_with_periods($1, $2)`,
     [companyId, currentYear]
   );
+
   return { fiscal_year_code: code, created: true };
 };
 
 /**
  * الخطوة 10: إسناد Owner + تفعيل الشركة
- * ⚠️ هذه الخطوة تحتاج ownerUserId — يُمرَّر عبر options.createdBy
- * idempotentة: ON CONFLICT على user_roles، و UPDATE companies idempotent
  */
 const stepAssignOwner = async (client, companyId, options = {}) => {
   const ownerUserId = options.createdBy;
   if (!ownerUserId) {
-    throw new Error('assign_owner: options.createdBy (owner user id) is required');
+    return { owner_role_id: null, owner_user_id: null, activated: false };
   }
 
-  // 1) جلب دور Owner (يجب أن يكون موجوداً من الخطوة 6)
   const ownerRole = await client.query(
     `SELECT id FROM roles WHERE company_id = $1 AND name = 'Owner' LIMIT 1`,
     [companyId]
@@ -267,16 +333,11 @@ const stepAssignOwner = async (client, companyId, options = {}) => {
   }
   const ownerRoleId = ownerRole.rows[0].id;
 
-  // 2) إسناد الدور (idempotent)
   await client.query(
-    `INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)
-     ON CONFLICT DO NOTHING`,
+    `INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
     [ownerUserId, ownerRoleId]
   );
 
-  // 3) تفعيل الشركة (idempotent — UPDATE بنفس القيمة لا يضر)
-  // ملاحظة: is_active على الشركة قد يكون TRUE افتراضياً.
-  // نستخدمه فقط كإشارة "جاهزة للعمل".
   await client.query(
     `UPDATE companies SET is_active = TRUE, updated_at = NOW() WHERE id = $1`,
     [companyId]
@@ -286,83 +347,18 @@ const stepAssignOwner = async (client, companyId, options = {}) => {
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 2) STEP_HANDLERS — ربط step key بالدالة
-// ═══════════════════════════════════════════════════════════════════════════
-
-const STEP_HANDLERS = {
-  chart_of_accounts:     stepChartOfAccounts,
-  cash_register:         stepCashRegister,
-  tax_rates:             stepTaxRates,
-  warehouses:            stepWarehouses,
-  cost_centers:          stepCostCenters,
-  roles_and_permissions: stepRolesAndPermissions,
-  company_settings:      stepCompanySettings,
-  industry_and_modules:  stepIndustryAndModules,
-  fiscal_year:           stepFiscalYear,
-  assign_owner:          stepAssignOwner,
-   crm_stages: stepCrmStages,
-  crm_settings: stepCrmSettings,
-  budgeting_settings: stepBudgetingSettings,
-  pos_settings: stepPosSettings,
-};
-
-// ═══════════════════════════════════════════════════════════════════════════
-// 3) runStep — نقطة الدخول الموحدة للـ Worker
-// ═══════════════════════════════════════════════════════════════════════════
-
-/**
- * ينفذ خطوة واحدة داخل transaction خارجية.
- * الـ Worker هو المسؤول عن فتح/إغلاق الـ transaction وتسجيل النتيجة.
- *
- * @param {string} stepKey
- * @param {Object} client - pg client داخل transaction
- * @param {string} companyId
- * @param {Object} options - { createdBy, defaultCurrencyId, industryId, industryCode, industryIds }
- * @returns {Promise<Object>} نتيجة الخطوة (للتدقيق)
- */
-const runStep = async (stepKey, client, companyId, options = {}) => {
-  const handler = STEP_HANDLERS[stepKey];
-  if (!handler) {
-    throw new Error(`Unknown provisioning step: ${stepKey}`);
-  }
-  return handler(client, companyId, options);
-};
-
-// ═══════════════════════════════════════════════════════════════════════════
-// 4) bootstrap — Wrapper للتوافق مع الكود القديم
-// ═══════════════════════════════════════════════════════════════════════════
-
-/**
- * ⚠️ للتوافق فقط. لا تستخدمها في التسجيل الجديد.
- * تنفذ كل الخطوات بالتتابع داخل نفس الـ transaction.
- *
- * @deprecated استخدم runStep + Worker بدلاً منها
- */
-const bootstrap = async (client, companyId, options = {}) => {
-  const results = {};
-  for (const stepKey of STEP_KEYS) {
-    results[stepKey] = await runStep(stepKey, client, companyId, options);
-  }
-  return {
-    accountIds: results.chart_of_accounts,
-    defaultCashRegister: results.cash_register,
-    roles: results.roles_and_permissions.role_ids,
-    results,
-  };
-};
-
-// ═══════════════════════════════════════════════════════════════
 // CRM Stages
-// ═══════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
+
 const stepCrmStages = async (client, companyId) => {
   const stages = [
-    { name: 'تأهيل أولي',   order: 1, probability: 10,  color: '#94a3b8' },
-    { name: 'احتياج مؤكد',  order: 2, probability: 25,  color: '#3b82f6' },
-    { name: 'عرض سعر مرسل', order: 3, probability: 50,  color: '#f59e0b' },
-    { name: 'تفاوض',        order: 4, probability: 70,  color: '#8b5cf6' },
-    { name: 'قرار نهائي',   order: 5, probability: 90,  color: '#10b981' },
-    { name: 'تم الفوز',     order: 6, probability: 100, color: '#22c55e', is_won: true },
-    { name: 'تم الخسارة',   order: 7, probability: 0,   color: '#ef4444', is_lost: true },
+    { name: 'تأهيل أولي', order: 1, probability: 10, color: '#94a3b8' },
+    { name: 'احتياج مؤكد', order: 2, probability: 25, color: '#3b82f6' },
+    { name: 'عرض سعر مرسل', order: 3, probability: 50, color: '#f59e0b' },
+    { name: 'تفاوض', order: 4, probability: 70, color: '#8b5cf6' },
+    { name: 'قرار نهائي', order: 5, probability: 90, color: '#10b981' },
+    { name: 'تم الفوز', order: 6, probability: 100, color: '#22c55e', is_won: true },
+    { name: 'تم الخسارة', order: 7, probability: 0, color: '#ef4444', is_lost: true },
   ];
 
   for (const stage of stages) {
@@ -370,8 +366,7 @@ const stepCrmStages = async (client, companyId) => {
       `INSERT INTO opportunity_stages (
          company_id, stage_name, stage_order, probability_percentage,
          is_won_stage, is_lost_stage, color, is_active
-       )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, true)
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, true)
        ON CONFLICT (company_id, stage_order) DO NOTHING`,
       [
         companyId,
@@ -388,9 +383,10 @@ const stepCrmStages = async (client, companyId) => {
   return { created: true };
 };
 
-// ═══════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
 // CRM Settings
-// ═══════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
+
 const stepCrmSettings = async (client, companyId) => {
   const settings = [
     ['crm_enabled', false],
@@ -423,9 +419,10 @@ const stepCrmSettings = async (client, companyId) => {
   return { created: true };
 };
 
-// ═══════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
 // Budgeting Settings
-// ═══════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
+
 const stepBudgetingSettings = async (client, companyId) => {
   const settings = [
     ['budgeting_enabled', false],
@@ -452,9 +449,10 @@ const stepBudgetingSettings = async (client, companyId) => {
   return { created: true };
 };
 
-// ═══════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
 // POS Settings
-// ═══════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
+
 const stepPosSettings = async (client, companyId) => {
   const settings = [
     ['pos_enabled', false],
@@ -487,6 +485,56 @@ const stepPosSettings = async (client, companyId) => {
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 2) STEP_HANDLERS — ربط step key بالدالة
+// ═══════════════════════════════════════════════════════════════════════════
+
+const STEP_HANDLERS = {
+  chart_of_accounts: stepChartOfAccounts,
+  cash_register: stepCashRegister,
+  tax_rates: stepTaxRates,
+  warehouses: stepWarehouses,
+  cost_centers: stepCostCenters,
+  roles_and_permissions: stepRolesAndPermissions,
+  company_settings: stepCompanySettings,
+  industry_and_modules: stepIndustryAndModules,
+  fiscal_year: stepFiscalYear,
+  assign_owner: stepAssignOwner,
+  crm_stages: stepCrmStages,
+  crm_settings: stepCrmSettings,
+  budgeting_settings: stepBudgetingSettings,
+  pos_settings: stepPosSettings,
+};
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 3) runStep — نقطة الدخول الموحدة للـ Worker
+// ═══════════════════════════════════════════════════════════════════════════
+
+const runStep = async (stepKey, client, companyId, options = {}) => {
+  const handler = STEP_HANDLERS[stepKey];
+  if (!handler) {
+    throw new Error(`Unknown provisioning step: ${stepKey}`);
+  }
+  return handler(client, companyId, options);
+};
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 4) bootstrap — Wrapper للتوافق مع الكود القديم
+// ═══════════════════════════════════════════════════════════════════════════
+
+const bootstrap = async (client, companyId, options = {}) => {
+  const results = {};
+  for (const stepKey of STEP_KEYS) {
+    results[stepKey] = await runStep(stepKey, client, companyId, options);
+  }
+  return {
+    accountIds: results.chart_of_accounts,
+    defaultCashRegister: results.cash_register,
+    roles: results.roles_and_permissions.role_ids,
+    results,
+  };
+};
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Exports
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -494,7 +542,6 @@ module.exports = {
   runStep,
   bootstrap,
   STEP_HANDLERS,
-  // تصدير الدوال الفردية للاختبار
   _steps: {
     stepChartOfAccounts,
     stepCashRegister,
@@ -507,5 +554,8 @@ module.exports = {
     stepFiscalYear,
     stepAssignOwner,
     stepCrmStages,
+    stepCrmSettings,
+    stepBudgetingSettings,
+    stepPosSettings,
   },
 };

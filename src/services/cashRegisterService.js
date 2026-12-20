@@ -8,16 +8,17 @@ const CashRegisterShift = require('../models/CashRegisterShift');
 const JournalEntry = require('../models/JournalEntry');
 const NumberingService = require('./numberingService');
 const currencyUtil = require('../utils/currency');
+const { resolveAccount } = require('./accountResolver');
 const {
   round2,
   assertBalanced,
   verifyJournalEntry,
 } = require('./journalHelper');
-const {
-  resolveOrEnsureAccount,
-  todayDb,
-} = require('./treasury/treasuryHelper');
 const approvalEngine = require('./approvals/approvalEngineService');
+
+// ═══════════════════════════════════════════════════════════════
+// Helpers
+// ═══════════════════════════════════════════════════════════════
 
 async function setAuditContext(client, companyId, userId) {
   await client.query(
@@ -39,18 +40,36 @@ async function assertActiveAccount(client, companyId, accountId, label) {
   return r.rows[0];
 }
 
+async function todayDb(client) {
+  const r = await client.query(`SELECT CURRENT_DATE::text AS d`);
+  return r.rows[0].d;
+}
+
+async function safeRollback(client, transactionStarted, label) {
+  if (!transactionStarted) return;
+  try {
+    await client.query('ROLLBACK');
+  } catch (e) {
+    console.error(`[cashRegister.${label}] ROLLBACK failed:`, e.message);
+  }
+}
+
 async function reverseJournal(client, companyId, userId, jeId, description, sourceId) {
   const original = await JournalEntry.findById(companyId, jeId, client);
   if (!original || !Array.isArray(original.lines) || original.lines.length === 0) {
     throw new ApiError(409, 'تعذر العثور على القيد المحاسبي الأصلي لعكسه');
   }
+
   const reversedLines = original.lines.map((l) => ({
     account_id: l.account_id,
+    cost_center_id: l.cost_center_id || null,
     debit: Number(l.credit),
     credit: Number(l.debit),
     description: `${description} — ${l.description || ''}`,
   }));
+
   assertBalanced(reversedLines, `في ${description}`);
+
   const reverse = await JournalEntry.create(client, companyId, {
     entry_date: await todayDb(client),
     description,
@@ -59,14 +78,50 @@ async function reverseJournal(client, companyId, userId, jeId, description, sour
     created_by: userId,
     lines: reversedLines,
   });
+
   await verifyJournalEntry(client, reverse.id, `في ${description}`);
   await JournalEntry.post(client, companyId, reverse.id, userId);
   return reverse.id;
 }
 
-/* ============================================================
- * 1) إنشاء صندوق نقدي جديد (+ قيد افتتاحي إن وُجد رصيد)
- * ============================================================ */
+async function _submitTransferToEngine(client, companyId, userId, transfer) {
+  const baseAmt = round2(Number(transfer.amount) * Number(transfer.exchange_rate || 1));
+  const outcome = await approvalEngine.submitDocument(
+    companyId,
+    userId,
+    {
+      document_type: 'cash_transfer',
+      entity_table: 'cash_transfers',
+      entity_id: transfer.id,
+      document_number: transfer.transfer_number,
+      title: `تحويل مالي ${transfer.transfer_number}`,
+      amount: baseAmt,
+      currency_id: transfer.currency_id,
+      metadata: {
+        from_cash_register_id: transfer.from_cash_register_id,
+        to_cash_register_id: transfer.to_cash_register_id,
+        from_bank_account_id: transfer.from_bank_account_id,
+        to_bank_account_id: transfer.to_bank_account_id,
+      },
+    },
+    client
+  );
+
+  if (outcome.auto_approved) {
+    await client.query(
+      `UPDATE cash_transfers
+       SET status = 'approved', approved_by = $1, approved_at = NOW()
+       WHERE id = $2 AND company_id = $3`,
+      [userId, transfer.id, companyId]
+    );
+  }
+  return outcome;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 1) إنشاء صندوق نقدي جديد (+ قيد افتتاحي إن وُجد رصيد)
+// ═══════════════════════════════════════════════════════════════
+
 const createRegister = async (companyId, userId, payload) => {
   const client = await pool.connect();
   let transactionStarted = false;
@@ -75,7 +130,10 @@ const createRegister = async (companyId, userId, payload) => {
     transactionStarted = true;
     await setAuditContext(client, companyId, userId);
 
-    const created = await CashRegister.create(client, companyId, payload);
+    const created = await CashRegister.create(client, companyId, {
+      ...payload,
+      created_by: userId,
+    });
 
     const openBal = round2(created.opening_balance || 0);
     if (openBal > 0) {
@@ -83,17 +141,22 @@ const createRegister = async (companyId, userId, payload) => {
       if (offsetAccountId) {
         await assertActiveAccount(client, companyId, offsetAccountId, 'الحساب المقابل للرصيد الافتتاحي');
       } else {
-        offsetAccountId = await resolveOrEnsureAccount(client, companyId, {
-          code: '3200',
-          name: 'الأرباح المحتجزة / أرصدة افتتاحية',
-          accountType: 'equity',
-          parentCode: '3000',
-        });
+        offsetAccountId = await resolveAccount(client, companyId, 'RETAINED_EARNINGS');
       }
 
       const lines = [
-        { account_id: created.account_id, debit: openBal, credit: 0, description: `رصيد افتتاحي صندوق: ${created.name}` },
-        { account_id: offsetAccountId, debit: 0, credit: openBal, description: `مقابل رصيد افتتاحي صندوق: ${created.name}` },
+        {
+          account_id: created.account_id,
+          debit: openBal,
+          credit: 0,
+          description: `رصيد افتتاحي صندوق: ${created.name}`,
+        },
+        {
+          account_id: offsetAccountId,
+          debit: 0,
+          credit: openBal,
+          description: `مقابل رصيد افتتاحي صندوق: ${created.name}`,
+        },
       ];
       assertBalanced(lines, 'في الرصيد الافتتاحي للصندوق');
 
@@ -109,8 +172,8 @@ const createRegister = async (companyId, userId, payload) => {
       await JournalEntry.post(client, companyId, je.id, userId);
 
       await client.query(
-        `UPDATE cash_registers SET opening_journal_entry_id = $1 WHERE id = $2`,
-        [je.id, created.id]
+        `UPDATE cash_registers SET opening_journal_entry_id = $1 WHERE id = $2 AND company_id = $3`,
+        [je.id, created.id, companyId]
       );
     }
 
@@ -119,10 +182,7 @@ const createRegister = async (companyId, userId, payload) => {
 
     return await CashRegister.findById(null, companyId, created.id);
   } catch (err) {
-    if (transactionStarted) {
-      try { await client.query('ROLLBACK'); }
-      catch (e) { console.error('[cashRegister.createRegister] ROLLBACK failed:', e.message); }
-    }
+    await safeRollback(client, transactionStarted, 'createRegister');
     if (err.code === '23505') {
       throw new ApiError(409, 'اسم الصندوق أو رمزه مستخدم مسبقاً في هذه الشركة');
     }
@@ -132,9 +192,10 @@ const createRegister = async (companyId, userId, payload) => {
   }
 };
 
-/* ============================================================
- * 2) تحديث صندوق نقدي
- * ============================================================ */
+// ═══════════════════════════════════════════════════════════════
+// 2) تحديث صندوق نقدي
+// ═══════════════════════════════════════════════════════════════
+
 const updateRegister = async (companyId, userId, id, payload) => {
   const client = await pool.connect();
   let transactionStarted = false;
@@ -163,10 +224,7 @@ const updateRegister = async (companyId, userId, id, payload) => {
 
     return await CashRegister.findById(null, companyId, updated.id);
   } catch (err) {
-    if (transactionStarted) {
-      try { await client.query('ROLLBACK'); }
-      catch (e) { console.error('[cashRegister.updateRegister] ROLLBACK failed:', e.message); }
-    }
+    await safeRollback(client, transactionStarted, 'updateRegister');
     if (err.code === '23505') {
       throw new ApiError(409, 'اسم الصندوق أو رمزه مستخدم مسبقاً في هذه الشركة');
     }
@@ -176,19 +234,105 @@ const updateRegister = async (companyId, userId, id, payload) => {
   }
 };
 
-/* ============================================================
- * 3) إنشاء تحويل مالي (draft أو pending_approval)
- * يدعم: صندوق <-> صندوق | صندوق <-> بنك | بنك <-> بنك
- * ============================================================ */
+// ═══════════════════════════════════════════════════════════════
+// 3) فتح صندوق موجود برصيد افتتاحي (عند عدم إدخاله أثناء الإنشاء)
+// ═══════════════════════════════════════════════════════════════
 
-/* ============================================================
- * 4) إرسال للاعتماد / اعتماد / رفض
- * ============================================================ */
+const openRegisterWithOpeningBalance = async (
+  companyId,
+  userId,
+  registerId,
+  openingBalance,
+  openingDate = null,
+  openingOffsetAccountId = null
+) => {
+  const client = await pool.connect();
+  let transactionStarted = false;
+  try {
+    await client.query('BEGIN');
+    transactionStarted = true;
+    await setAuditContext(client, companyId, userId);
+
+    const register = await CashRegister.findById(client, companyId, registerId);
+    if (!register) throw new ApiError(404, 'الصندوق غير موجود');
+
+    if (Number(register.opening_balance || 0) !== 0 || register.opening_journal_entry_id) {
+      throw new ApiError(400, 'الصندوق لديه رصيد افتتاحي مسبق');
+    }
+
+    const openBal = round2(openingBalance);
+    if (!Number.isFinite(openBal) || openBal < 0) {
+      throw new ApiError(400, 'الرصيد الافتتاحي يجب أن يكون 0 أو أكبر');
+    }
+
+    if (openBal === 0) {
+      await client.query('COMMIT');
+      transactionStarted = false;
+      return register;
+    }
+
+    const pDate = openingDate || (await todayDb(client));
+    let offsetAccountId = openingOffsetAccountId;
+    if (offsetAccountId) {
+      await assertActiveAccount(client, companyId, offsetAccountId, 'الحساب المقابل للرصيد الافتتاحي');
+    } else {
+      offsetAccountId = await resolveAccount(client, companyId, 'RETAINED_EARNINGS');
+    }
+
+    const lines = [
+      {
+        account_id: register.account_id,
+        debit: openBal,
+        credit: 0,
+        description: `رصيد افتتاحي صندوق: ${register.name}`,
+      },
+      {
+        account_id: offsetAccountId,
+        debit: 0,
+        credit: openBal,
+        description: `مقابل رصيد افتتاحي صندوق: ${register.name}`,
+      },
+    ];
+    assertBalanced(lines, 'في الرصيد الافتتاحي للصندوق');
+
+    const je = await JournalEntry.create(client, companyId, {
+      entry_date: pDate,
+      description: `رصيد افتتاحي لصندوق ${register.name}`,
+      source_type: 'cash_register_opening',
+      source_id: register.id,
+      created_by: userId,
+      lines,
+    });
+    await verifyJournalEntry(client, je.id, 'في الرصيد الافتتاحي للصندوق');
+    await JournalEntry.post(client, companyId, je.id, userId);
+
+    await client.query(
+      `UPDATE cash_registers
+       SET opening_balance = $1, opening_balance_date = $2, opening_journal_entry_id = $3
+       WHERE id = $4 AND company_id = $5`,
+      [openBal, pDate, je.id, register.id, companyId]
+    );
+
+    await client.query('COMMIT');
+    transactionStarted = false;
+    return await CashRegister.findById(null, companyId, register.id);
+  } catch (err) {
+    await safeRollback(client, transactionStarted, 'openRegisterWithOpeningBalance');
+    throw err;
+  } finally {
+    client.release();
+  }
+};
+
+// ═══════════════════════════════════════════════════════════════
+// 4) إنشاء تحويل مالي (صندوق <-> صندوق | صندوق <-> بنك | بنك <-> بنك)
+// ═══════════════════════════════════════════════════════════════
+
 const createTransfer = async (companyId, userId, payload) => {
   const from_cash_register_id = payload.from_cash_register_id || payload.from_register_id || null;
-  const to_cash_register_id   = payload.to_cash_register_id   || payload.to_register_id   || null;
-  const from_bank_account_id  = payload.from_bank_account_id  || null;
-  const to_bank_account_id    = payload.to_bank_account_id    || null;
+  const to_cash_register_id = payload.to_cash_register_id || payload.to_register_id || null;
+  const from_bank_account_id = payload.from_bank_account_id || null;
+  const to_bank_account_id = payload.to_bank_account_id || null;
 
   if (from_cash_register_id && from_bank_account_id) {
     throw new ApiError(400, 'لا يمكن تحديد صندوق وحساب بنكي معاً كمصدر');
@@ -226,15 +370,22 @@ const createTransfer = async (companyId, userId, payload) => {
 
     const tDate = payload.transfer_date || (await todayDb(client));
 
+    // ─── تحديد الحساب المصدر ───
     let resolvedFromAccountId = payload.from_account_id || null;
     let fromCurrencyId = payload.currency_id || null;
 
     if (from_cash_register_id) {
-      const fromReg = await CashRegister.resolveAccount(client, companyId, { cash_register_id: from_cash_register_id });
+      const fromReg = await CashRegister.resolveAccount(client, companyId, {
+        cash_register_id: from_cash_register_id,
+      });
       resolvedFromAccountId = fromReg.account_id;
       if (!fromCurrencyId) fromCurrencyId = fromReg.currency_id;
     } else if (from_bank_account_id) {
-      const { account: fromBank } = await BankAccount.lockAndGetBalance(client, companyId, from_bank_account_id);
+      const { account: fromBank } = await BankAccount.lockAndGetBalance(
+        client,
+        companyId,
+        from_bank_account_id
+      );
       resolvedFromAccountId = fromBank.account_id;
       if (!fromCurrencyId) fromCurrencyId = fromBank.currency_id;
     } else if (resolvedFromAccountId) {
@@ -243,15 +394,22 @@ const createTransfer = async (companyId, userId, payload) => {
       throw new ApiError(400, 'يجب تحديد الصندوق أو الحساب البنكي المحوَّل منه');
     }
 
+    // ─── تحديد الحساب الوجهة ───
     let resolvedToAccountId = payload.to_account_id || null;
     let toCurrencyId = payload.to_currency_id || null;
 
     if (to_cash_register_id) {
-      const toReg = await CashRegister.resolveAccount(client, companyId, { cash_register_id: to_cash_register_id });
+      const toReg = await CashRegister.resolveAccount(client, companyId, {
+        cash_register_id: to_cash_register_id,
+      });
       resolvedToAccountId = toReg.account_id;
       if (!toCurrencyId) toCurrencyId = toReg.currency_id;
     } else if (to_bank_account_id) {
-      const { account: toBank } = await BankAccount.lockAndGetBalance(client, companyId, to_bank_account_id);
+      const { account: toBank } = await BankAccount.lockAndGetBalance(
+        client,
+        companyId,
+        to_bank_account_id
+      );
       resolvedToAccountId = toBank.account_id;
       if (!toCurrencyId) toCurrencyId = toBank.currency_id;
     } else if (resolvedToAccountId) {
@@ -264,6 +422,7 @@ const createTransfer = async (companyId, userId, payload) => {
       throw new ApiError(400, 'لا يمكن التحويل من وإلى نفس الحساب');
     }
 
+    // ─── العملة وسعر الصرف ───
     if (!fromCurrencyId) {
       const compRes = await client.query(`SELECT currency_id FROM companies WHERE id = $1`, [companyId]);
       fromCurrencyId = compRes.rows[0]?.currency_id;
@@ -276,16 +435,12 @@ const createTransfer = async (companyId, userId, payload) => {
       exchangeRate = Number(ex.rate) || 1;
     }
 
-    const toAmount = payload.to_amount !== undefined && payload.to_amount !== null
-      ? round2(payload.to_amount)
-      : amt;
+    const toAmount =
+      payload.to_amount !== undefined && payload.to_amount !== null
+        ? round2(payload.to_amount)
+        : amt;
 
-    const inTransitAccountId = await resolveOrEnsureAccount(client, companyId, {
-      code: '1119',
-      name: 'تحويلات نقدية في الطريق',
-      accountType: 'asset',
-      parentCode: '1110',
-    });
+    const inTransitAccountId = await resolveAccount(client, companyId, 'CASH_IN_TRANSIT');
 
     const transferNumber = await NumberingService.next(client, companyId, 'cash_transfer', {
       prefix: 'CTR-',
@@ -322,9 +477,7 @@ const createTransfer = async (companyId, userId, payload) => {
     await client.query('COMMIT');
     transactionStarted = false;
   } catch (err) {
-    if (transactionStarted) {
-      try { await client.query('ROLLBACK'); } catch (_) {}
-    }
+    await safeRollback(client, transactionStarted, 'createTransfer');
     throw err;
   } finally {
     client.release();
@@ -336,45 +489,17 @@ const createTransfer = async (companyId, userId, payload) => {
   return CashRegister.findTransferById(null, companyId, createdId);
 };
 
-async function _submitTransferToEngine(client, companyId, userId, transfer) {
-  const baseAmt = round2(Number(transfer.amount) * Number(transfer.exchange_rate || 1));
-  const outcome = await approvalEngine.submitDocument(
-    companyId,
-    userId,
-    {
-      document_type: 'cash_transfer',
-      entity_table: 'cash_transfers',
-      entity_id: transfer.id,
-      document_number: transfer.transfer_number,
-      title: `تحويل مالي ${transfer.transfer_number}`,
-      amount: baseAmt,
-      currency_id: transfer.currency_id,
-      metadata: {
-        from_cash_register_id: transfer.from_cash_register_id,
-        to_cash_register_id: transfer.to_cash_register_id,
-        from_bank_account_id: transfer.from_bank_account_id,
-        to_bank_account_id: transfer.to_bank_account_id,
-      },
-    },
-    client
-  );
-
-  if (outcome.auto_approved) {
-    await client.query(
-      `UPDATE cash_transfers
-       SET status = 'approved', approved_by = $1, approved_at = NOW()
-       WHERE id = $2 AND company_id = $3`,
-      [userId, transfer.id, companyId]
-    );
-  }
-  return outcome;
-}
+// ═══════════════════════════════════════════════════════════════
+// 5) إرسال للاعتماد / اعتماد / رفض
+// ═══════════════════════════════════════════════════════════════
 
 const submitTransfer = async (companyId, userId, transferId) => {
   const client = await pool.connect();
+  let transactionStarted = false;
   let approvalOutcome = null;
   try {
     await client.query('BEGIN');
+    transactionStarted = true;
     await setAuditContext(client, companyId, userId);
 
     const r = await client.query(
@@ -389,8 +514,9 @@ const submitTransfer = async (companyId, userId, transferId) => {
 
     approvalOutcome = await _submitTransferToEngine(client, companyId, userId, tr);
     await client.query('COMMIT');
+    transactionStarted = false;
   } catch (err) {
-    await client.query('ROLLBACK');
+    await safeRollback(client, transactionStarted, 'submitTransfer');
     throw err;
   } finally {
     client.release();
@@ -402,8 +528,10 @@ const submitTransfer = async (companyId, userId, transferId) => {
 
 const approveTransfer = async (companyId, userId, transferId) => {
   const client = await pool.connect();
+  let transactionStarted = false;
   try {
     await client.query('BEGIN');
+    transactionStarted = true;
     await setAuditContext(client, companyId, userId);
 
     const chk = await client.query(
@@ -425,9 +553,10 @@ const approveTransfer = async (companyId, userId, transferId) => {
     if (!r.rowCount) throw new ApiError(400, 'لا يمكن اعتماد التحويل في حالته الحالية');
 
     await client.query('COMMIT');
+    transactionStarted = false;
     return CashRegister.findTransferById(null, companyId, transferId);
   } catch (err) {
-    await client.query('ROLLBACK');
+    await safeRollback(client, transactionStarted, 'approveTransfer');
     throw err;
   } finally {
     client.release();
@@ -436,8 +565,10 @@ const approveTransfer = async (companyId, userId, transferId) => {
 
 const rejectTransfer = async (companyId, userId, transferId, reason) => {
   const client = await pool.connect();
+  let transactionStarted = false;
   try {
     await client.query('BEGIN');
+    transactionStarted = true;
     await setAuditContext(client, companyId, userId);
 
     const chk = await client.query(
@@ -459,21 +590,20 @@ const rejectTransfer = async (companyId, userId, transferId, reason) => {
     if (!r.rowCount) throw new ApiError(400, 'لا يمكن رفض التحويل في حالته الحالية');
 
     await client.query('COMMIT');
+    transactionStarted = false;
     return CashRegister.findTransferById(null, companyId, transferId);
   } catch (err) {
-    await client.query('ROLLBACK');
+    await safeRollback(client, transactionStarted, 'rejectTransfer');
     throw err;
   } finally {
     client.release();
   }
 };
 
+// ═══════════════════════════════════════════════════════════════
+// 6) إرسال مبلغ التحويل (approved -> in_transit)
+// ═══════════════════════════════════════════════════════════════
 
-
-/* ============================================================
- * 5) إرسال مبلغ التحويل (approved -> in_transit)
- * توقيت خروج المبلغ: عند dispatch مع فحص الرصيد السالب + قيد للحساب الوسيط 1119
- * ============================================================ */
 const dispatchTransfer = async (companyId, userId, transferId, payload = {}) => {
   const client = await pool.connect();
   let transactionStarted = false;
@@ -493,14 +623,19 @@ const dispatchTransfer = async (companyId, userId, transferId, payload = {}) => 
       throw new ApiError(400, `يجب اعتماد التحويل أولاً قبل الإرسال (الحالة الحالية: ${tr.status})`);
     }
 
-    // قفل المصدر وفحص عدم الرصيد السالب
+    // قفل المصدر وفحص عدم الرصيد السالب + الوردية
     let fromShiftId = payload.from_shift_id || tr.from_shift_id || null;
     if (tr.from_cash_register_id) {
       const { register, currentBalance } = await CashRegister.lockAndGetBalance(
-        client, companyId, tr.from_cash_register_id
+        client,
+        companyId,
+        tr.from_cash_register_id
       );
       if (currentBalance < Number(tr.amount) - 0.01) {
-        throw new ApiError(400, `رصيد الصندوق "${register.name}" غير كافٍ (${currentBalance} < ${tr.amount})`);
+        throw new ApiError(
+          400,
+          `رصيد الصندوق "${register.name}" غير كافٍ (${currentBalance} < ${tr.amount})`
+        );
       }
       if (!fromShiftId) {
         const openShift = await CashRegisterShift.findOpenByRegister(client, companyId, register.id);
@@ -511,19 +646,20 @@ const dispatchTransfer = async (companyId, userId, transferId, payload = {}) => 
       }
     } else if (tr.from_bank_account_id) {
       const { account: fromBank, currentBalance } = await BankAccount.lockAndGetBalance(
-        client, companyId, tr.from_bank_account_id
+        client,
+        companyId,
+        tr.from_bank_account_id
       );
       if (currentBalance < Number(tr.amount) - 0.01) {
-        throw new ApiError(400, `رصيد الحساب البنكي "${fromBank.account_name}" غير كافٍ (${currentBalance} < ${tr.amount})`);
+        throw new ApiError(
+          400,
+          `رصيد الحساب البنكي "${fromBank.account_name}" غير كافٍ (${currentBalance} < ${tr.amount})`
+        );
       }
     }
 
-    const inTransitAccountId = tr.in_transit_account_id || await resolveOrEnsureAccount(client, companyId, {
-      code: '1119',
-      name: 'تحويلات نقدية في الطريق',
-      accountType: 'asset',
-      parentCode: '1110',
-    });
+    const inTransitAccountId =
+      tr.in_transit_account_id || (await resolveAccount(client, companyId, 'CASH_IN_TRANSIT'));
 
     const baseAmt = round2(Number(tr.amount) * Number(tr.exchange_rate || 1));
     const lines = [
@@ -556,7 +692,8 @@ const dispatchTransfer = async (companyId, userId, transferId, payload = {}) => 
     // إنشاء حركة بنكية صادرة إذا كان المصدر بنكاً
     if (tr.from_bank_account_id) {
       const txNum = await NumberingService.next(client, companyId, 'bank_transaction', {
-        prefix: 'BNK-', pad: 5,
+        prefix: 'BNK-',
+        pad: 5,
       });
       await BankTransaction.create(client, companyId, {
         bank_account_id: tr.from_bank_account_id,
@@ -588,27 +725,25 @@ const dispatchTransfer = async (companyId, userId, transferId, payload = {}) => 
            dispatch_journal_entry_id = $3,
            dispatched_by = $4,
            dispatched_at = NOW()
-       WHERE id = $5`,
-      [fromShiftId, inTransitAccountId, dispatchJe.id, userId, tr.id]
+       WHERE id = $5 AND company_id = $6`,
+      [fromShiftId, inTransitAccountId, dispatchJe.id, userId, tr.id, companyId]
     );
 
     await client.query('COMMIT');
     transactionStarted = false;
     return CashRegister.findTransferById(null, companyId, tr.id);
   } catch (err) {
-    if (transactionStarted) {
-      try { await client.query('ROLLBACK'); } catch (_) {}
-    }
+    await safeRollback(client, transactionStarted, 'dispatchTransfer');
     throw err;
   } finally {
     client.release();
   }
 };
 
-/* ============================================================
- * 6) تأكيد استلام التحويل (in_transit -> confirmed)
- * يدخل المبلغ إلى الوجهة ويقفل الحساب الوسيط 1119
- * ============================================================ */
+// ═══════════════════════════════════════════════════════════════
+// 7) تأكيد استلام التحويل (in_transit -> confirmed)
+// ═══════════════════════════════════════════════════════════════
+
 const confirmTransferReceipt = async (companyId, userId, transferId, payload = {}) => {
   const client = await pool.connect();
   let transactionStarted = false;
@@ -625,16 +760,27 @@ const confirmTransferReceipt = async (companyId, userId, transferId, payload = {
     const tr = trRes.rows[0];
 
     if (tr.status !== 'in_transit') {
-      throw new ApiError(400, `لا يمكن تأكيد استلام تحويل في حالة "${tr.status}" — يجب أن يكون في حالة in_transit`);
+      throw new ApiError(
+        400,
+        `لا يمكن تأكيد استلام تحويل في حالة "${tr.status}" — يجب أن يكون في حالة in_transit`
+      );
     }
 
+    // قفل الوجهة وفحص الوردية
     let toShiftId = payload.to_shift_id || tr.to_shift_id || null;
     if (tr.to_cash_register_id) {
-      const { register } = await CashRegister.lockAndGetBalance(client, companyId, tr.to_cash_register_id);
+      const { register } = await CashRegister.lockAndGetBalance(
+        client,
+        companyId,
+        tr.to_cash_register_id
+      );
       if (!toShiftId) {
         const openShift = await CashRegisterShift.findOpenByRegister(client, companyId, register.id);
         if (register.require_shift && !openShift) {
-          throw new ApiError(400, `يجب فتح وردية على الصندوق المستلم "${register.name}" لتأكيد الاستلام`);
+          throw new ApiError(
+            400,
+            `يجب فتح وردية على الصندوق المستلم "${register.name}" لتأكيد الاستلام`
+          );
         }
         toShiftId = openShift?.id || null;
       }
@@ -676,7 +822,8 @@ const confirmTransferReceipt = async (companyId, userId, transferId, payload = {
 
     if (tr.to_bank_account_id) {
       const txNum = await NumberingService.next(client, companyId, 'bank_transaction', {
-        prefix: 'BNK-', pad: 5,
+        prefix: 'BNK-',
+        pad: 5,
       });
       await BankTransaction.create(client, companyId, {
         bank_account_id: tr.to_bank_account_id,
@@ -710,26 +857,25 @@ const confirmTransferReceipt = async (companyId, userId, transferId, payload = {
            received_at = NOW(),
            confirmed_by = $3,
            confirmed_at = NOW()
-       WHERE id = $4`,
-      [toShiftId, receiptJe.id, userId, tr.id]
+       WHERE id = $4 AND company_id = $5`,
+      [toShiftId, receiptJe.id, userId, tr.id, companyId]
     );
 
     await client.query('COMMIT');
     transactionStarted = false;
     return CashRegister.findTransferById(null, companyId, tr.id);
   } catch (err) {
-    if (transactionStarted) {
-      try { await client.query('ROLLBACK'); } catch (_) {}
-    }
+    await safeRollback(client, transactionStarted, 'confirmTransferReceipt');
     throw err;
   } finally {
     client.release();
   }
 };
 
-/* ============================================================
- * 7) إلغاء تحويل مالي (عكس القيود والحركات البنكية بأمان)
- * ============================================================ */
+// ═══════════════════════════════════════════════════════════════
+// 8) إلغاء تحويل مالي (عكس القيود والحركات البنكية بأمان)
+// ═══════════════════════════════════════════════════════════════
+
 const cancelTransfer = async (companyId, userId, transferId, reason = null) => {
   const client = await pool.connect();
   let transactionStarted = false;
@@ -751,40 +897,78 @@ const cancelTransfer = async (companyId, userId, transferId, reason = null) => {
     // إغلاق طلب الموافقة النشط إن وُجد
     if (transfer.approval_request_id) {
       await client.query(
-        `UPDATE approval_request_steps SET status = 'cancelled', is_active_step = FALSE
+        `UPDATE approval_request_steps
+         SET status = 'cancelled', is_active_step = FALSE
          WHERE request_id = $1 AND status IN ('pending', 'waiting')`,
         [transfer.approval_request_id]
       );
       await client.query(
-        `UPDATE approval_requests SET status = 'cancelled', final_decision_by = $1, final_decision_at = NOW(), final_comment = $2
+        `UPDATE approval_requests
+         SET status = 'cancelled', final_decision_by = $1, final_decision_at = NOW(), final_comment = $2
          WHERE id = $3 AND status IN ('pending', 'returned_for_edit')`,
         [userId, reason, transfer.approval_request_id]
       );
     }
 
+    // التحقق من رصيد الوجهة عند إلغاء تحويل مؤكد
     if (transfer.status === 'confirmed') {
       const destAmt = round2(transfer.to_amount ?? transfer.amount);
       if (transfer.to_cash_register_id) {
-        const { currentBalance } = await CashRegister.lockAndGetBalance(client, companyId, transfer.to_cash_register_id);
+        const { currentBalance } = await CashRegister.lockAndGetBalance(
+          client,
+          companyId,
+          transfer.to_cash_register_id
+        );
         if (currentBalance < destAmt - 0.01) {
-          throw new ApiError(400, `لا يمكن إلغاء التحويل لأن رصيد الصندوق المستلم (${currentBalance}) سيصبح سالباً`);
+          throw new ApiError(
+            400,
+            `لا يمكن إلغاء التحويل لأن رصيد الصندوق المستلم (${currentBalance}) سيصبح سالباً`
+          );
         }
       } else if (transfer.to_bank_account_id) {
-        const { currentBalance } = await BankAccount.lockAndGetBalance(client, companyId, transfer.to_bank_account_id);
+        const { currentBalance } = await BankAccount.lockAndGetBalance(
+          client,
+          companyId,
+          transfer.to_bank_account_id
+        );
         if (currentBalance < destAmt - 0.01) {
-          throw new ApiError(400, `لا يمكن إلغاء التحويل لأن رصيد البنك المستلم (${currentBalance}) سيصبح سالباً`);
+          throw new ApiError(
+            400,
+            `لا يمكن إلغاء التحويل لأن رصيد البنك المستلم (${currentBalance}) سيصبح سالباً`
+          );
         }
       }
     }
 
     if (transfer.receipt_journal_entry_id) {
-      await reverseJournal(client, companyId, userId, transfer.receipt_journal_entry_id, `عكس استلام تحويل ${transfer.transfer_number}`, transfer.id);
+      await reverseJournal(
+        client,
+        companyId,
+        userId,
+        transfer.receipt_journal_entry_id,
+        `عكس استلام تحويل ${transfer.transfer_number}`,
+        transfer.id
+      );
     } else if (transfer.status === 'confirmed' && transfer.journal_entry_id) {
-      await reverseJournal(client, companyId, userId, transfer.journal_entry_id, `عكس تحويل ${transfer.transfer_number}`, transfer.id);
+      await reverseJournal(
+        client,
+        companyId,
+        userId,
+        transfer.journal_entry_id,
+        `عكس تحويل ${transfer.transfer_number}`,
+        transfer.id
+      );
     }
 
     if (transfer.dispatch_journal_entry_id) {
-      await reverseJournal(client, companyId, userId, transfer.dispatch_journal_entry_id, `عكس إرسال تحويل ${transfer.transfer_number}`, transfer.id);
+      await reverseJournal(
+        client,
+        companyId,
+        userId,
+        transfer.dispatch_journal_entry_id,
+        `عكس إرسال تحويل ${transfer.transfer_number}`,
+        transfer.id
+      );
     }
 
     const bankTxs = await client.query(
@@ -794,7 +978,10 @@ const cancelTransfer = async (companyId, userId, transferId, reason = null) => {
       [companyId, transfer.id]
     );
     for (const btx of bankTxs.rows) {
-      const revNum = await NumberingService.next(client, companyId, 'bank_transaction', { prefix: 'BNK-', pad: 5 });
+      const revNum = await NumberingService.next(client, companyId, 'bank_transaction', {
+        prefix: 'BNK-',
+        pad: 5,
+      });
       await BankTransaction.create(client, companyId, {
         bank_account_id: btx.bank_account_id,
         transaction_number: revNum,
@@ -815,8 +1002,10 @@ const cancelTransfer = async (companyId, userId, transferId, reason = null) => {
         posted_by: userId,
       });
       await client.query(
-        `UPDATE bank_account_transactions SET movement_stage = 'reversed', cancelled_by = $1, cancelled_at = NOW() WHERE id = $2`,
-        [userId, btx.id]
+        `UPDATE bank_account_transactions
+         SET movement_stage = 'reversed', cancelled_by = $1, cancelled_at = NOW()
+         WHERE id = $2 AND company_id = $3`,
+        [userId, btx.id, companyId]
       );
     }
 
@@ -831,18 +1020,57 @@ const cancelTransfer = async (companyId, userId, transferId, reason = null) => {
     transactionStarted = false;
     return CashRegister.findTransferById(null, companyId, transferId);
   } catch (err) {
-    if (transactionStarted) {
-      try { await client.query('ROLLBACK'); } catch (_) {}
-    }
+    await safeRollback(client, transactionStarted, 'cancelTransfer');
     throw err;
   } finally {
     client.release();
   }
 };
 
-/* ============================================================
- * 8) كشف حساب الصندوق التفصيلي
- * ============================================================ */
+// ═══════════════════════════════════════════════════════════════
+// 9) أرصدة الصندوق وكشف الحساب التفصيلي
+// ═══════════════════════════════════════════════════════════════
+
+const getRegisterBalance = async (companyId, registerId) => {
+  const register = await CashRegister.findById(null, companyId, registerId);
+  if (!register) throw new ApiError(404, 'الصندوق غير موجود');
+  if (!register.account_id) throw new ApiError(400, 'هذا الصندوق غير مرتبط بحساب في شجرة الحسابات');
+
+  const balRes = await pool.query(
+    `SELECT COALESCE(SUM(jel.debit - jel.credit), 0)::numeric AS net
+     FROM journal_entry_lines jel
+     INNER JOIN journal_entries je ON je.id = jel.journal_entry_id
+     WHERE je.company_id = $1
+       AND jel.account_id = $2
+       AND je.status = 'posted'`,
+    [companyId, register.account_id]
+  );
+
+  return round2(balRes.rows[0]?.net || 0);
+};
+
+const getRegisterBalanceAtDate = async (companyId, registerId, targetDate = null, inclusive = false) => {
+  const register = await CashRegister.findById(null, companyId, registerId);
+  if (!register) throw new ApiError(404, 'الصندوق غير موجود');
+  if (!register.account_id) throw new ApiError(400, 'هذا الصندوق غير مرتبط بحساب في شجرة الحسابات');
+
+  if (!targetDate) return 0;
+
+  const op = inclusive ? '<=' : '<';
+  const balRes = await pool.query(
+    `SELECT COALESCE(SUM(jel.debit - jel.credit), 0)::numeric AS net
+     FROM journal_entry_lines jel
+     INNER JOIN journal_entries je ON je.id = jel.journal_entry_id
+     WHERE je.company_id = $1
+       AND jel.account_id = $2
+       AND je.status = 'posted'
+       AND je.entry_date::date ${op} $3::date`,
+    [companyId, register.account_id, targetDate]
+  );
+
+  return round2(balRes.rows[0]?.net || 0);
+};
+
 const getRegisterStatement = async (companyId, registerId, { date_from, date_to } = {}) => {
   const register = await CashRegister.findById(null, companyId, registerId);
   if (!register) throw new ApiError(404, 'الصندوق النقدي غير موجود');
@@ -850,15 +1078,7 @@ const getRegisterStatement = async (companyId, registerId, { date_from, date_to 
 
   let openingBalance = 0;
   if (date_from) {
-    const openRes = await pool.query(
-      `SELECT COALESCE(SUM(jel.debit - jel.credit), 0)::numeric AS net_before
-       FROM journal_entry_lines jel
-       INNER JOIN journal_entries je ON je.id = jel.journal_entry_id
-       WHERE je.company_id = $1 AND jel.account_id = $2
-         AND je.status = 'posted' AND je.entry_date::date < $3::date`,
-      [companyId, register.account_id, date_from]
-    );
-    openingBalance = round2(openRes.rows[0]?.net_before || 0);
+    openingBalance = await getRegisterBalanceAtDate(companyId, registerId, date_from, false);
   }
 
   const params = [companyId, register.account_id];
@@ -879,7 +1099,7 @@ const getRegisterStatement = async (companyId, registerId, { date_from, date_to 
        je.entry_date,
        je.entry_number,
        je.source_type AS reference_type,
-       COALESCE(p.voucher_number, exp.expense_number, ct.transfer_number, je.entry_number::text) AS reference_number,
+       COALESCE(p.voucher_number, ex.expense_number, ct.transfer_number, je.entry_number::text) AS reference_number,
        COALESCE(NULLIF(jel.description, ''), je.description) AS description,
        COALESCE(jel.debit, 0)::numeric AS debit,
        COALESCE(jel.credit, 0)::numeric AS credit,
@@ -887,7 +1107,7 @@ const getRegisterStatement = async (companyId, registerId, { date_from, date_to 
      FROM journal_entry_lines jel
      INNER JOIN journal_entries je ON je.id = jel.journal_entry_id
      LEFT JOIN payments p ON je.source_type = 'payment' AND p.id = je.source_id
-     LEFT JOIN expenses exp ON je.source_type = 'expense' AND exp.id = je.source_id
+     LEFT JOIN expenses ex ON je.source_type = 'expense' AND ex.id = je.source_id
      LEFT JOIN cash_transfers ct ON je.source_type IN ('cash_transfer','cash_transfer_dispatch','cash_transfer_receipt') AND ct.id = je.source_id
      LEFT JOIN users u ON u.id = je.created_by
      WHERE ${conditions.join(' AND ')}
@@ -927,9 +1147,14 @@ const getRegisterStatement = async (companyId, registerId, { date_from, date_to 
   };
 };
 
+// ═══════════════════════════════════════════════════════════════
+// Exports
+// ═══════════════════════════════════════════════════════════════
+
 module.exports = {
   createRegister,
   updateRegister,
+  openRegisterWithOpeningBalance,
   createTransfer,
   submitTransfer,
   approveTransfer,
@@ -937,5 +1162,7 @@ module.exports = {
   dispatchTransfer,
   confirmTransferReceipt,
   cancelTransfer,
+  getRegisterBalance,
+  getRegisterBalanceAtDate,
   getRegisterStatement,
 };

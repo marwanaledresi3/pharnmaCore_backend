@@ -6,9 +6,34 @@ const NumberingService = require('./numberingService');
 const approvalEngine = require('./approvals/approvalEngineService');
 const { setTenantContext, round2 } = require('./treasury/treasuryHelper');
 
-// ═══════════════════════════════════════════════════════════════
-// أدوات تحقق
-// ═══════════════════════════════════════════════════════════════
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function parseIsoDateOnly(value, fieldName) {
+  if (value === undefined || value === null || value === '') {
+    throw new ApiError(400, `${fieldName} مطلوب`);
+  }
+  const raw = value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
+  const match = ISO_DATE_RE.exec(raw);
+  if (!match) {
+    throw new ApiError(400, `صيغة التاريخ يجب أن تكون YYYY-MM-DD في (${fieldName})`);
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const utcDate = new Date(Date.UTC(year, month - 1, day));
+
+  if (
+    utcDate.getUTCFullYear() !== year ||
+    utcDate.getUTCMonth() !== month - 1 ||
+    utcDate.getUTCDate() !== day
+  ) {
+    throw new ApiError(400, `التاريخ غير موجود أو غير صالح في (${fieldName}): ${raw}`);
+  }
+
+  return { iso: raw, date: utcDate };
+}
+
 function parsePositiveNumber(value, fieldName) {
   const num = Number(value);
   if (!Number.isFinite(num) || num <= 0) {
@@ -45,17 +70,12 @@ function parseIntegerNumber(value, fieldName, fallback = 0, min = 0) {
 }
 
 function validateDateRange(startDate, endDate) {
-  if (!startDate || !endDate) {
-    throw new ApiError(400, 'تاريخ البداية (start_date) وتاريخ النهاية (end_date) مطلوبان');
-  }
-  const s = new Date(startDate);
-  const e = new Date(endDate);
-  if (Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) {
-    throw new ApiError(400, 'صيغة تاريخ العقد غير صالحة');
-  }
-  if (e < s) {
+  const start = parseIsoDateOnly(startDate, 'تاريخ البداية (start_date)');
+  const end = parseIsoDateOnly(endDate, 'تاريخ النهاية (end_date)');
+  if (end.date < start.date) {
     throw new ApiError(400, 'تاريخ نهاية العقد يجب أن يكون مساوياً أو لاحقاً لتاريخ البداية');
   }
+  return { startIso: start.iso, endIso: end.iso };
 }
 
 function normalizeContractItems(rawItems, defaultTaxRate = 0) {
@@ -83,9 +103,6 @@ function normalizeContractItems(rawItems, defaultTaxRate = 0) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// تحويل أخطاء PostgreSQL
-// ═══════════════════════════════════════════════════════════════
 function mapPgServiceError(err) {
   if (err instanceof ApiError) return err;
 
@@ -117,9 +134,6 @@ function mapPgServiceError(err) {
   return err;
 }
 
-// ═══════════════════════════════════════════════════════════════
-// غلاف معاملة موحّد
-// ═══════════════════════════════════════════════════════════════
 async function runInTx(companyId, userId, exec, { afterCommit } = {}) {
   const client = await pool.connect();
   try {
@@ -142,9 +156,6 @@ async function runInTx(companyId, userId, exec, { afterCommit } = {}) {
   }
 }
 
-// ═══════════════════════════════════════════════════════════════
-// تحقق وحدة الخدمات
-// ═══════════════════════════════════════════════════════════════
 async function ensureServicesModuleEnabled(client, companyId) {
   const { rows } = await client.query(
     `SELECT public.fn_is_module_enabled($1, 'services') AS enabled`,
@@ -156,7 +167,14 @@ async function ensureServicesModuleEnabled(client, companyId) {
 }
 
 async function resolveCurrencyId(client, companyId, payloadCurrencyId) {
-  if (payloadCurrencyId) return payloadCurrencyId;
+  if (payloadCurrencyId) {
+    const { rowCount } = await client.query(
+      `SELECT id FROM currencies WHERE id = $1`,
+      [payloadCurrencyId]
+    );
+    if (!rowCount) throw new ApiError(400, 'العملة المحددة غير موجودة');
+    return payloadCurrencyId;
+  }
   const { rows } = await client.query(
     `SELECT currency_id FROM companies WHERE id = $1`,
     [companyId]
@@ -164,9 +182,23 @@ async function resolveCurrencyId(client, companyId, payloadCurrencyId) {
   return rows[0]?.currency_id || null;
 }
 
-// ═══════════════════════════════════════════════════════════════
-// قراءة
-// ═══════════════════════════════════════════════════════════════
+async function validateOptionalReferences(client, companyId, payload) {
+  if (payload.branch_id) {
+    const res = await client.query(
+      `SELECT id FROM branches WHERE id = $1 AND company_id = $2`,
+      [payload.branch_id, companyId]
+    );
+    if (!res.rowCount) throw new ApiError(400, 'الفرع غير موجود في هذه الشركة');
+  }
+  if (payload.cost_center_id) {
+    const res = await client.query(
+      `SELECT id FROM cost_centers WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
+      [payload.cost_center_id, companyId]
+    );
+    if (!res.rowCount) throw new ApiError(400, 'مركز التكلفة غير موجود أو غير نشط');
+  }
+}
+
 async function list(companyId, filters = {}) {
   return ServiceContract.list(companyId, filters);
 }
@@ -185,9 +217,6 @@ async function listDueBillings(companyId, filters = {}) {
   return ServiceContract.listDueBillings(companyId, filters);
 }
 
-// ═══════════════════════════════════════════════════════════════
-// إنشاء
-// ═══════════════════════════════════════════════════════════════
 async function create(companyId, userId, payload) {
   return runInTx(companyId, userId, async (client) => {
     await ensureServicesModuleEnabled(client, companyId);
@@ -207,7 +236,8 @@ async function create(companyId, userId, payload) {
       throw new ApiError(400, 'العميل غير موجود في هذه الشركة');
     }
 
-    validateDateRange(payload.start_date, payload.end_date);
+    await validateOptionalReferences(client, companyId, payload);
+    const { startIso, endIso } = validateDateRange(payload.start_date, payload.end_date);
 
     const currencyId = await resolveCurrencyId(client, companyId, payload.currency_id);
     if (!currencyId) {
@@ -283,8 +313,8 @@ async function create(companyId, userId, payload) {
         account_manager_id: payload.account_manager_id || null,
         currency_id: currencyId,
         exchange_rate: exchangeRate,
-        start_date: String(payload.start_date).slice(0, 10),
-        end_date: String(payload.end_date).slice(0, 10),
+        start_date: startIso,
+        end_date: endIso,
         auto_renew: Boolean(payload.auto_renew),
         renewal_notice_days: renewalNoticeDays,
         billing_cycle: billingCycle,
@@ -297,7 +327,7 @@ async function create(companyId, userId, payload) {
           payload.sla_response_hours !== undefined ? payload.sla_response_hours : null,
         sla_resolution_hours:
           payload.sla_resolution_hours !== undefined ? payload.sla_resolution_hours : null,
-        status: isImmediateActive ? 'active' : 'draft',
+        status: 'draft',
         terms_and_conditions: payload.terms_and_conditions || null,
         notes: payload.notes || null,
         created_by: userId,
@@ -332,9 +362,6 @@ async function create(companyId, userId, payload) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// تحديث
-// ═══════════════════════════════════════════════════════════════
 async function update(companyId, userId, id, payload) {
   return runInTx(companyId, userId, async (client) => {
     await ensureServicesModuleEnabled(client, companyId);
@@ -368,7 +395,7 @@ async function update(companyId, userId, id, payload) {
     const effectiveStart =
       payload.start_date !== undefined ? payload.start_date : existing.start_date;
     const effectiveEnd = payload.end_date !== undefined ? payload.end_date : existing.end_date;
-    validateDateRange(effectiveStart, effectiveEnd);
+    const { startIso, endIso } = validateDateRange(effectiveStart, effectiveEnd);
 
     if (payload.customer_id) {
       const custRes = await client.query(
@@ -379,6 +406,10 @@ async function update(companyId, userId, id, payload) {
         throw new ApiError(400, 'العميل غير موجود في هذه الشركة');
       }
     }
+    if (payload.currency_id !== undefined) {
+      await resolveCurrencyId(client, companyId, payload.currency_id);
+    }
+    await validateOptionalReferences(client, companyId, payload);
 
     if (payload.exchange_rate !== undefined)
       parsePositiveNumber(payload.exchange_rate, 'exchange_rate');
@@ -423,10 +454,9 @@ async function update(companyId, userId, id, payload) {
     const patch = {};
     for (const k of allowed) {
       if (payload[k] !== undefined) {
-        patch[k] =
-          k === 'start_date' || k === 'end_date'
-            ? String(payload[k]).slice(0, 10)
-            : payload[k];
+        if (k === 'start_date') patch[k] = startIso;
+        else if (k === 'end_date') patch[k] = endIso;
+        else patch[k] = payload[k];
       }
     }
 
@@ -462,9 +492,6 @@ async function update(companyId, userId, id, payload) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// إرسال للاعتماد
-// ═══════════════════════════════════════════════════════════════
 async function submit(companyId, userId, id) {
   let approvalOutcome = null;
 
@@ -512,7 +539,9 @@ async function submit(companyId, userId, id) {
     },
     {
       afterCommit: async () => {
-        await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
+        if (approvalOutcome) {
+          await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
+        }
       },
     }
   );
@@ -524,9 +553,6 @@ async function submit(companyId, userId, id) {
   };
 }
 
-// ═══════════════════════════════════════════════════════════════
-// تفعيل
-// ═══════════════════════════════════════════════════════════════
 async function activate(companyId, userId, id) {
   return runInTx(companyId, userId, async (client) => {
     await ensureServicesModuleEnabled(client, companyId);
@@ -541,9 +567,6 @@ async function activate(companyId, userId, id) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// تغيير الحالة
-// ═══════════════════════════════════════════════════════════════
 async function changeStatus(companyId, userId, id, targetStatus, notes) {
   return runInTx(companyId, userId, async (client) => {
     await ensureServicesModuleEnabled(client, companyId);
@@ -565,9 +588,6 @@ async function changeStatus(companyId, userId, id, targetStatus, notes) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// جدولة الفوترة
-// ═══════════════════════════════════════════════════════════════
 async function generateSchedule(companyId, userId, id) {
   return runInTx(companyId, userId, async (client) => {
     await ensureServicesModuleEnabled(client, companyId);
@@ -634,9 +654,6 @@ async function skipSchedule(companyId, userId, scheduleId) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// التصدير
-// ═══════════════════════════════════════════════════════════════
 module.exports = {
   list,
   getById,

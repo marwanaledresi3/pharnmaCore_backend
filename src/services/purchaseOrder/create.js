@@ -71,6 +71,26 @@ const create = async (companyId, userId, payload) => {
 
     const payment = validatePaymentType(payload);
 
+    const bankMethods = ['bank', 'cheque', 'card', 'wallet'];
+    if (
+      ['cash', 'partial'].includes(payment.payment_type) &&
+      bankMethods.includes(String(payment.payment_method || '').toLowerCase())
+    ) {
+      const bankAccount = await client.query(
+        `SELECT id
+         FROM bank_accounts
+         WHERE company_id = $1 AND is_active = TRUE
+         LIMIT 1`,
+        [companyId]
+      );
+      if (!bankAccount.rowCount) {
+        throw new ApiError(
+          400,
+          'يجب إضافة حساب بنكي نشط لشركتكم قبل إنشاء أمر الشراء ذي الدفع البنكي'
+        );
+      }
+    }
+
     // تحديد الصندوق النقدي إذا كان الدفع نقداً (cash) ومطلوباً
     // ✅ تحديد الصندوق النقدي إذا كان الدفع نقداً (cash) أو مُرِّر صراحةً
     let resolvedCashRegisterId = payload.cash_register_id || null;

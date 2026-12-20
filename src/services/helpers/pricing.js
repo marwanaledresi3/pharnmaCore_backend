@@ -229,7 +229,15 @@ async function assertMinSellingPrice(client, {
   );
 
   if (!r.rowCount) {
-    throw new ApiError(400, `Unit ${unitId} not configured for product ${productId}`);
+    const product = await client.query(
+      `SELECT name FROM products WHERE id = $1`,
+      [productId]
+    );
+    const productName = product.rows[0]?.name || productId;
+    throw new ApiError(
+      400,
+      `Unit ${unitId} not configured for product "${productName}"`
+    );
   }
 
   const min = r.rows[0].min_selling_price;

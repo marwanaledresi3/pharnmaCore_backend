@@ -4,6 +4,7 @@ const {
   round2,
   paginate,
 } = require('../services/treasury/treasuryHelper');
+const ApiError = require('../errors/ApiError');
 
 class Cheque {
   static async list(companyId, filters = {}) {
@@ -71,10 +72,10 @@ class Cheque {
            c.name AS customer_name,
            s.name AS supplier_name
          FROM cheques ch
-         LEFT JOIN bank_accounts ba ON ba.id = ch.bank_account_id
+         LEFT JOIN bank_accounts ba ON ba.id = ch.bank_account_id AND ba.company_id = ch.company_id
          JOIN currencies cu ON cu.id = ch.currency_id
-         LEFT JOIN customers c ON c.id = ch.customer_id
-         LEFT JOIN suppliers s ON s.id = ch.supplier_id
+         LEFT JOIN customers c ON c.id = ch.customer_id AND c.company_id = ch.company_id
+         LEFT JOIN suppliers s ON s.id = ch.supplier_id AND s.company_id = ch.company_id
          WHERE ${where}
          ORDER BY ch.due_date ASC, ch.created_at DESC
          LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -106,10 +107,10 @@ class Cheque {
            c.name AS customer_name,
            s.name AS supplier_name
          FROM cheques ch
-         LEFT JOIN bank_accounts ba ON ba.id = ch.bank_account_id
+         LEFT JOIN bank_accounts ba ON ba.id = ch.bank_account_id AND ba.company_id = ch.company_id
          JOIN currencies cu ON cu.id = ch.currency_id
-         LEFT JOIN customers c ON c.id = ch.customer_id
-         LEFT JOIN suppliers s ON s.id = ch.supplier_id
+         LEFT JOIN customers c ON c.id = ch.customer_id AND c.company_id = ch.company_id
+         LEFT JOIN suppliers s ON s.id = ch.supplier_id AND s.company_id = ch.company_id
          WHERE ch.id = $1 AND ch.company_id = $2`,
         [id, companyId]
       );
@@ -118,7 +119,7 @@ class Cheque {
       const hist = await db.query(
         `SELECT h.*, u.name AS changed_by_name
          FROM cheque_status_history h
-         LEFT JOIN users u ON u.id = h.changed_by
+         LEFT JOIN users u ON u.id = h.changed_by AND u.company_id = h.company_id
          WHERE h.cheque_id = $1 AND h.company_id = $2
          ORDER BY h.changed_at ASC`,
         [id, companyId]
@@ -131,6 +132,18 @@ class Cheque {
   }
 
   static async create(client, companyId, data) {
+    const amount = Number(data.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new ApiError(400, 'قيمة الشيك يجب أن تكون أكبر من صفر');
+    }
+    const exchangeRate =
+      data.exchange_rate !== undefined && data.exchange_rate !== null
+        ? Number(data.exchange_rate)
+        : 1;
+    if (!Number.isFinite(exchangeRate) || exchangeRate <= 0) {
+      throw new ApiError(400, 'سعر الصرف غير صالح');
+    }
+
     const r = await client.query(
       `INSERT INTO cheques (
          company_id, cheque_record_number, cheque_number, cheque_type,
@@ -152,9 +165,9 @@ class Cheque {
         data.beneficiary_name || null,
         data.customer_id || null,
         data.supplier_id || null,
-        round2(data.amount),
+        round2(amount),
         data.currency_id,
-        data.exchange_rate || 1,
+        exchangeRate,
         data.issue_date,
         data.due_date,
         data.received_date || null,

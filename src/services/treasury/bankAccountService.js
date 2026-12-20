@@ -7,10 +7,9 @@ const {
   withTenantTx,
   withTenantRead,
   round2,
-  resolveOrEnsureAccount,
   todayDb,
 } = require('./treasuryHelper');
-
+const { resolveAccount } = require('../accountResolver');
 async function resolveOrCreateBankGlAccount(client, companyId, { account_id, account_name }) {
   if (account_id) {
     const check = await client.query(
@@ -70,6 +69,7 @@ const create = async (companyId, userId, payload) => {
     const bankName = String(payload.bank_name || '').trim();
     const accountName = String(payload.account_name || '').trim();
     const accountNumber = String(payload.account_number || '').trim();
+
     if (!bankName || !accountName || !accountNumber) {
       throw new ApiError(400, 'اسم البنك واسم الحساب ورقم الحساب حقول مطلوبة');
     }
@@ -108,6 +108,7 @@ const create = async (companyId, userId, payload) => {
     if (openingBalance < 0) {
       throw new ApiError(400, 'الرصيد الافتتاحي لا يمكن أن يكون سالباً');
     }
+
     const openingDate = payload.opening_balance_date || (await todayDb(client));
 
     let created;
@@ -140,12 +141,7 @@ const create = async (companyId, userId, payload) => {
         );
         if (!chk.rowCount) throw new ApiError(400, 'الحساب المقابل للرصيد الافتتاحي غير موجود أو غير نشط');
       } else {
-        offsetAccountId = await resolveOrEnsureAccount(client, companyId, {
-          code: '3200',
-          name: 'الأرباح المحتجزة / أرصدة افتتاحية',
-          accountType: 'equity',
-          parentCode: '3000',
-        });
+        offsetAccountId = await resolveAccount(client, companyId, 'RETAINED_EARNINGS');
       }
 
       const lines = [
@@ -162,6 +158,7 @@ const create = async (companyId, userId, payload) => {
           description: `مقابل رصيد افتتاحي بنكي: ${accountName}`,
         },
       ];
+
       assertBalanced(lines, 'في الرصيد الافتتاحي للحساب البنكي');
 
       const je = await JournalEntry.create(client, companyId, {
@@ -172,6 +169,7 @@ const create = async (companyId, userId, payload) => {
         created_by: userId,
         lines,
       });
+
       await verifyJournalEntry(client, je.id, 'في الرصيد الافتتاحي للحساب البنكي');
       await JournalEntry.post(client, companyId, je.id, userId);
 

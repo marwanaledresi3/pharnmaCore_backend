@@ -165,7 +165,7 @@ router.get(
     query('product_type').optional().isIn(PRODUCT_TYPES),
     query('has_global_link').optional().isIn(['true', 'false']),
     query('page').optional().isInt({ min: 1 }),
-    query('limit').optional().isInt({ min: 1, max: 100 }),
+    query('limit').optional().isInt({ min: 1, max: 200 }),
   ],
   validate,
   ctrl.list

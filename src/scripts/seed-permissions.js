@@ -438,42 +438,57 @@ const PERMISSIONS = [
   { code: 'reports.services.view',      name: 'عرض تقارير ربحية عقود الخدمات',        module: 'services' },
 
   // Purchase Requests
-{ code: 'purchase_requests.view',    name: 'عرض طلبات الشراء',    module: 'purchase_requests' },
-{ code: 'purchase_requests.create',  name: 'إنشاء طلب شراء',      module: 'purchase_requests' },
-{ code: 'purchase_requests.update',  name: 'تعديل طلب شراء',      module: 'purchase_requests' },
-{ code: 'purchase_requests.submit',  name: 'إرسال طلب شراء للاعتماد', module: 'purchase_requests' },
-{ code: 'purchase_requests.approve', name: 'اعتماد طلب شراء',     module: 'purchase_requests' },
-{ code: 'purchase_requests.reject',  name: 'رفض طلب شراء',        module: 'purchase_requests' },
-{ code: 'purchase_requests.cancel',  name: 'إلغاء طلب شراء',      module: 'purchase_requests' },
-{ code: 'purchase_requests.convert_to_rfq', name: 'تحويل طلب شراء إلى RFQ', module: 'purchase_requests' },
+  { code: 'purchase_requests.view',    name: 'عرض طلبات الشراء',    module: 'purchase_requests' },
+  { code: 'purchase_requests.create',  name: 'إنشاء طلب شراء',      module: 'purchase_requests' },
+  { code: 'purchase_requests.update',  name: 'تعديل طلب شراء',      module: 'purchase_requests' },
+  { code: 'purchase_requests.submit',  name: 'إرسال طلب شراء للاعتماد', module: 'purchase_requests' },
+  { code: 'purchase_requests.approve', name: 'اعتماد طلب شراء',     module: 'purchase_requests' },
+  { code: 'purchase_requests.reject',  name: 'رفض طلب شراء',        module: 'purchase_requests' },
+  { code: 'purchase_requests.cancel',  name: 'إلغاء طلب شراء',      module: 'purchase_requests' },
+  { code: 'purchase_requests.convert_to_rfq', name: 'تحويل طلب شراء إلى RFQ', module: 'purchase_requests' },
 
-// RFQs
-{ code: 'rfqs.view',    name: 'عرض طلبات عروض الأسعار', module: 'rfqs' },
-{ code: 'rfqs.create',  name: 'إنشاء RFQ',              module: 'rfqs' },
-{ code: 'rfqs.update',  name: 'تعديل RFQ',              module: 'rfqs' },
-{ code: 'rfqs.send',    name: 'إرسال RFQ للموردين',     module: 'rfqs' },
-{ code: 'rfqs.quote.manage', name: 'إدارة عروض الموردين', module: 'rfqs' },
-{ code: 'rfqs.evaluate', name: 'تقييم العروض',          module: 'rfqs' },
-{ code: 'rfqs.award',   name: 'ترسية RFQ وتحويل لأمر شراء', module: 'rfqs' },
-{ code: 'rfqs.cancel',  name: 'إلغاء RFQ',              module: 'rfqs' },
+  // RFQs
+  { code: 'rfqs.view',    name: 'عرض طلبات عروض الأسعار', module: 'rfqs' },
+  { code: 'rfqs.create',  name: 'إنشاء RFQ',              module: 'rfqs' },
+  { code: 'rfqs.update',  name: 'تعديل RFQ',              module: 'rfqs' },
+  { code: 'rfqs.send',    name: 'إرسال RFQ للموردين',     module: 'rfqs' },
+  { code: 'rfqs.quote.manage', name: 'إدارة عروض الموردين', module: 'rfqs' },
+  { code: 'rfqs.evaluate', name: 'تقييم العروض',          module: 'rfqs' },
+  { code: 'rfqs.award',   name: 'ترسية RFQ وتحويل لأمر شراء', module: 'rfqs' },
+  { code: 'rfqs.cancel',  name: 'إلغاء RFQ',              module: 'rfqs' },
 
-// Sales Quotations
-{ code: 'sales_quotations.view',    name: 'عرض عروض أسعار العملاء', module: 'sales_quotations' },
-{ code: 'sales_quotations.create',  name: 'إنشاء عرض سعر',          module: 'sales_quotations' },
-{ code: 'sales_quotations.update',  name: 'تعديل عرض سعر',          module: 'sales_quotations' },
-{ code: 'sales_quotations.submit',  name: 'إرسال عرض سعر للاعتماد', module: 'sales_quotations' },
-{ code: 'sales_quotations.approve', name: 'اعتماد عرض سعر',         module: 'sales_quotations' },
-{ code: 'sales_quotations.send',    name: 'إرسال عرض السعر للعميل', module: 'sales_quotations' },
-{ code: 'sales_quotations.accept',  name: 'تسجيل قبول العميل',      module: 'sales_quotations' },
-{ code: 'sales_quotations.convert_to_so', name: 'تحويل لعرض سعر إلى أمر بيع', module: 'sales_quotations' },
-{ code: 'sales_quotations.cancel',  name: 'إلغاء عرض سعر',          module: 'sales_quotations' },
+  // Sales Quotations
+  { code: 'sales_quotations.view',    name: 'عرض عروض أسعار العملاء', module: 'sales_quotations' },
+  { code: 'sales_quotations.create',  name: 'إنشاء عرض سعر',          module: 'sales_quotations' },
+  { code: 'sales_quotations.update',  name: 'تعديل عرض سعر',          module: 'sales_quotations' },
+  { code: 'sales_quotations.submit',  name: 'إرسال عرض سعر للاعتماد', module: 'sales_quotations' },
+  { code: 'sales_quotations.approve', name: 'اعتماد عرض سعر',         module: 'sales_quotations' },
+  { code: 'sales_quotations.send',    name: 'إرسال عرض السعر للعميل', module: 'sales_quotations' },
+  { code: 'sales_quotations.accept',  name: 'تسجيل قبول العميل',      module: 'sales_quotations' },
+  { code: 'sales_quotations.convert_to_so', name: 'تحويل لعرض سعر إلى أمر بيع', module: 'sales_quotations' },
+  { code: 'sales_quotations.cancel',  name: 'إلغاء عرض سعر',          module: 'sales_quotations' },
 
-// Pharmacy safe dispensing
-{ code: 'pharma.patient.view',       name: 'عرض ملف المريض الصيدلاني', module: 'pharma_safety' },
-{ code: 'pharma.patient.manage',     name: 'إدارة ملف المريض الصيدلاني', module: 'pharma_safety' },
-{ code: 'pharma.prescriptions.view', name: 'عرض الوصفات الطبية', module: 'pharma_safety' },
-{ code: 'pharma.prescriptions.manage', name: 'إدارة الوصفات الطبية', module: 'pharma_safety' },
-  
+  // Pharmacy safe dispensing
+  { code: 'pharma.patient.view',       name: 'عرض ملف المريض الصيدلاني', module: 'pharma_safety' },
+  { code: 'pharma.patient.manage',     name: 'إدارة ملف المريض الصيدلاني', module: 'pharma_safety' },
+  { code: 'pharma.prescriptions.view', name: 'عرض الوصفات الطبية', module: 'pharma_safety' },
+  { code: 'pharma.prescriptions.manage', name: 'إدارة الوصفات الطبية', module: 'pharma_safety' },
+    
+  // ═══════════════════════════════════════════════════════════
+  // Opening Balances (الأرصدة الافتتاحية)
+  // ═══════════════════════════════════════════════════════════
+  { code: 'opening_balances.view',   name: 'عرض الأرصدة الافتتاحية',          module: 'accounting' },
+  { code: 'opening_balances.create', name: 'إدخال وترحيل الأرصدة الافتتاحية',  module: 'accounting' },
+  { code: 'opening_balances.cancel', name: 'إلغاء وعكس الأرصدة الافتتاحية',   module: 'accounting' },
+
+  // ═══════════════════════════════════════════════════════════
+  // 18.5) Account Mappings (ربط الحسابات بالأدوار المحاسبية) 🆕
+  // ═══════════════════════════════════════════════════════════
+  { code: 'account_mappings.view',    name: 'عرض ربط الحسابات بالأدوار',   module: 'accounting' },
+  { code: 'account_mappings.manage',  name: 'إنشاء/تعديل ربط حساب بدور',   module: 'accounting' },
+  { code: 'account_mappings.approve', name: 'اعتماد ربط حساب (draft→active)', module: 'accounting' },
+  { code: 'account_mappings.disable', name: 'تعطيل/حذف ربط حساب',          module: 'accounting' },
+
   ...require('../data/hrPermissions'),
   ...require('../data/fixedAssetsPermissions'),
   ...require('../data/custodyPermissions'),

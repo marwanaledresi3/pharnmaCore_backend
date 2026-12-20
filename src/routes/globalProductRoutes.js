@@ -9,6 +9,7 @@ const {
   authenticate,
   requireCompany,
   authorize,
+  requireOwner,
 } = require('../middlewares/authMiddleware');
 const validate = require('../middlewares/validateMiddleware');
 
@@ -213,6 +214,7 @@ router.get(
 router.patch(
   '/:id',
   authorize('global_products.update'),
+  requireOwner,
   updateRules,
   validate,
   asyncHandler(ctrl.update)
@@ -222,6 +224,7 @@ router.patch(
 router.post(
   '/:id/verify',
   authorize('global_products.verify'),
+  requireOwner,
   [param('id').isUUID()],
   validate,
   asyncHandler(ctrl.verify)
@@ -231,6 +234,7 @@ router.post(
 router.post(
   '/:id/archive',
   authorize('global_products.manage'),
+  requireOwner,
   [
     param('id').isUUID(),
     body('reason').optional().isString().trim().isLength({ max: 1000 }),
@@ -243,6 +247,7 @@ router.post(
 router.post(
   '/:id/merge',
   authorize('global_products.manage'),
+  requireOwner,
   [
     param('id').isUUID(),
     body('target_id').isUUID(),

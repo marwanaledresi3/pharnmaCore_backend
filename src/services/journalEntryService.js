@@ -1,21 +1,25 @@
 // services/journalEntryService.js
 const { pool } = require('../config/pool');
-const JournalEntry = require('../models/JournalEntry');
-const { VALID_SOURCE_TYPES } = JournalEntry;
 const ApiError = require('../errors/ApiError');
+const JournalEntry = require('../models/JournalEntry');
+const approvalEngine = require('./approvals/approvalEngineService');
+const { setTenantContext } = require('./treasury/treasuryHelper');
 const {
   round2,
   assertBalanced,
-  assertOpenAccountingPeriod,
+  validateCostCenters,
   verifyJournalEntry,
 } = require('./journalHelper');
-const approvalEngine = require('./approvals/approvalEngineService');
-const { setTenantContext } = require('./treasury/treasuryHelper');
 
 // ═══════════════════════════════════════════════════════════════
-// التحقق من السطور ومراكز التكلفة والفترات المالية والمشاريع
+// Helpers
 // ═══════════════════════════════════════════════════════════════
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
+ * التحقق من وجود مشروع نشط
+ */
 const assertValidProject = async (client, companyId, projectId) => {
   if (!projectId) return null;
   const projRes = await client.query(
@@ -29,60 +33,74 @@ const assertValidProject = async (client, companyId, projectId) => {
 };
 
 /**
- * تحقق شامل من السطور:
- *  1. 2 سطر على الأقل
- *  2. debit/credit >= 0
- *  3. لا debit و credit معاً
- *  4. لا سطر صفر
- *  5. التوازن (assertBalanced)
- *  6. كل حساب موجود + نشط + postable (بدون أطفال)
- *  7. أي cost_center_id في السطور يتبع نفس الشركة + نشط + postable + بدون أبناء نشطين
+ * التحقق الشامل من سطور القيد
+ * - 2 سطر على الأقل
+ * - debit/credit >= 0
+ * - لا debit و credit معاً
+ * - لا سطر صفر
+ * - account_id موجود ونشط وقابل للترحيل
+ * - cost_center_id صالح إن وُجد
  */
 const validateLines = async (client, companyId, lines) => {
   if (!Array.isArray(lines) || lines.length < 2) {
-    throw new ApiError(400, 'At least 2 lines are required');
+    throw new ApiError(400, `قيد محاسبي غير صالح: يجب أن يحتوي على سطرين على الأقل (المُدخل: ${lines?.length || 0})`);
   }
 
   const accountIds = new Set();
   const costCenterIds = new Set();
 
-  for (const line of lines) {
-    if (!line.account_id) {
-      throw new ApiError(400, 'account_id is required on every line');
-    }
-    accountIds.add(line.account_id);
+  // 1. التحقق من صحة كل سطر
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    const d = Number(l.debit || 0);
+    const c = Number(l.credit || 0);
 
-    if (line.cost_center_id) {
-      costCenterIds.add(line.cost_center_id);
+    if (!l.account_id) {
+      throw new ApiError(400, `قيد: السطر ${i + 1} بدون account_id`);
     }
 
-    const debit = Number(line.debit || 0);
-    const credit = Number(line.credit || 0);
+    if (!UUID_REGEX.test(l.account_id)) {
+      throw new ApiError(400, `قيد: السطر ${i + 1} يحتوي account_id غير صالح`);
+    }
 
-    if (!Number.isFinite(debit) || !Number.isFinite(credit)) {
-      throw new ApiError(400, 'Debit/credit must be valid numbers');
+    if (l.cost_center_id !== undefined && l.cost_center_id !== null && l.cost_center_id !== '') {
+      if (typeof l.cost_center_id !== 'string' || !UUID_REGEX.test(l.cost_center_id)) {
+        throw new ApiError(400, `قيد: السطر ${i + 1} يحتوي cost_center_id غير صالح`);
+      }
+      costCenterIds.add(l.cost_center_id);
     }
-    if (debit < 0 || credit < 0) {
-      throw new ApiError(400, 'Debit/credit must be >= 0');
+
+    if (!Number.isFinite(d) || !Number.isFinite(c)) {
+      throw new ApiError(400, `قيد: السطر ${i + 1} يحتوي قيمة غير رقمية`);
     }
-    if (debit > 0 && credit > 0) {
-      throw new ApiError(400, 'A line cannot have both debit and credit');
+
+    if (d < 0 || c < 0) {
+      throw new ApiError(400, `قيد: السطر ${i + 1} يحتوي قيمة سالبة`);
     }
-    if (debit === 0 && credit === 0) {
-      throw new ApiError(400, 'A line must have either debit or credit > 0');
+
+    if (d > 0 && c > 0) {
+      throw new ApiError(400, `قيد: السطر ${i + 1} لا يمكن أن يحتوي مدين ودائن معاً`);
     }
+
+    if (d === 0 && c === 0) {
+      throw new ApiError(400, `قيد: السطر ${i + 1} صفر (يجب أن يحتوي مدين أو دائن > 0)`);
+    }
+
+    accountIds.add(l.account_id);
   }
 
-  assertBalanced(lines, 'في القيد');
+  // 2. التحقق من التوازن
+  assertBalanced(lines, 'في القيد اليدوي');
 
+  // 3. التحقق من وجود الحسابات ونشاطها وقابليتها للترحيل
   const accountsRes = await client.query(
-    `SELECT
-       a.id, a.code, a.is_active, a.account_type,
-       EXISTS (
-         SELECT 1 FROM chart_of_accounts c WHERE c.parent_id = a.id AND c.company_id = a.company_id
-       ) AS has_children
-     FROM chart_of_accounts a
-     WHERE a.company_id = $1 AND a.id = ANY($2::uuid[])`,
+    `SELECT 
+       id, 
+       code, 
+       is_active,
+       EXISTS (SELECT 1 FROM chart_of_accounts WHERE parent_id = coa.id) AS has_children
+     FROM chart_of_accounts coa
+     WHERE company_id = $1 AND id = ANY($2)`,
     [companyId, Array.from(accountIds)]
   );
 
@@ -104,28 +122,26 @@ const validateLines = async (client, companyId, lines) => {
     }
   }
 
+  // 4. التحقق من مراكز التكلفة
   if (costCenterIds.size > 0) {
     const ccRes = await client.query(
-      `SELECT
-         cc.id,
-         cc.code,
-         cc.is_active,
-         cc.is_postable,
-         EXISTS (
-           SELECT 1 FROM cost_centers child
-            WHERE child.parent_id = cc.id AND child.company_id = cc.company_id AND child.is_active = true
-         ) AS has_active_children
+      `SELECT 
+         id, 
+         code, 
+         is_active,
+         is_postable,
+         EXISTS (SELECT 1 FROM cost_centers WHERE parent_id = cc.id) AS has_active_children
        FROM cost_centers cc
-       WHERE cc.company_id = $1 AND cc.id = ANY($2::uuid[])`,
+       WHERE company_id = $1 AND id = ANY($2)`,
       [companyId, Array.from(costCenterIds)]
     );
 
     if (ccRes.rowCount !== costCenterIds.size) {
-      const foundCc = ccRes.rows.map((r) => r.id);
-      const missingCc = Array.from(costCenterIds).filter((id) => !foundCc.includes(id));
+      const found = ccRes.rows.map((r) => r.id);
+      const missing = Array.from(costCenterIds).filter((id) => !found.includes(id));
       throw new ApiError(
         400,
-        `One or more cost centers not found in this company: ${missingCc.join(', ')}`
+        `One or more cost centers not found in this company: ${missing.join(', ')}`
       );
     }
 
@@ -143,14 +159,28 @@ const validateLines = async (client, companyId, lines) => {
 };
 
 /**
- * يتحقق من أن الفترة المالية لتاريخ القيد ليست locked أو closed قبل الترحيل/إلغاء الترحيل.
+ * التحقق من أن الفترة المالية لتاريخ القيد ليست locked أو closed
  */
 const assertPeriodOpen = async (client, companyId, entryDate) => {
-  await assertOpenAccountingPeriod(client, companyId, entryDate, 'للقيد المحاسبي');
+  const res = await client.query(
+    `SELECT 1 FROM fiscal_years 
+     WHERE company_id = $1 
+       AND $2::date BETWEEN start_date AND end_date
+       AND status = 'open'
+     LIMIT 1`,
+    [companyId, entryDate]
+  );
+
+  if (!res.rowCount) {
+    throw new ApiError(
+      400,
+      `لا توجد سنة مالية مفتوحة للتاريخ ${entryDate}. يرجى التحقق من إعدادات السنوات المالية.`
+    );
+  }
 };
 
 // ═══════════════════════════════════════════════════════════════
-// CREATE
+// CREATE (إنشاء قيد يدوي)
 // ═══════════════════════════════════════════════════════════════
 
 const create = async (companyId, userId, payload) => {
@@ -178,14 +208,12 @@ const create = async (companyId, userId, payload) => {
     await verifyJournalEntry(client, entry.id, 'في إنشاء القيد');
 
     const full = await JournalEntry.findById(companyId, entry.id, client);
-
     await client.query('COMMIT');
     transactionStarted = false;
     return full;
   } catch (err) {
     if (transactionStarted) {
-      try { await client.query('ROLLBACK'); }
-      catch (e) { console.error('[journalEntry.create] ROLLBACK failed:', e.message); }
+      try { await client.query('ROLLBACK'); } catch (e) { console.error('[journalEntry.create] ROLLBACK failed:', e.message); }
     }
     throw err;
   } finally {
@@ -194,7 +222,74 @@ const create = async (companyId, userId, payload) => {
 };
 
 // ═══════════════════════════════════════════════════════════════
-// SUBMIT FOR APPROVAL
+// UPDATE (تعديل قيد مسودة فقط)
+// ═══════════════════════════════════════════════════════════════
+
+const update = async (companyId, userId, id, payload) => {
+  const client = await pool.connect();
+  let transactionStarted = false;
+  try {
+    await client.query('BEGIN');
+    transactionStarted = true;
+    await setTenantContext(client, companyId, userId);
+
+    // التحقق من عدم وجود طلب اعتماد معلق
+    const pendingAr = await client.query(
+      `SELECT 1 FROM approval_requests
+       WHERE company_id = $1 AND entity_table = 'journal_entries' AND entity_id = $2 AND status = 'pending'
+       LIMIT 1`,
+      [companyId, id]
+    );
+    if (pendingAr.rowCount) {
+      throw new ApiError(400, 'لا يمكن تعديل أو حذف قيد قيد المراجعة في مركز الموافقات');
+    }
+
+    const currentRes = await client.query(
+      `SELECT entry_date, project_id FROM journal_entries WHERE id = $1 AND company_id = $2`,
+      [id, companyId]
+    );
+    if (!currentRes.rowCount) throw new ApiError(404, 'Journal entry not found');
+
+    const effectiveDate = payload.entry_date ?? currentRes.rows[0].entry_date;
+    const effectiveProjectId =
+      payload.project_id !== undefined
+        ? await assertValidProject(client, companyId, payload.project_id || null)
+        : currentRes.rows[0].project_id || null;
+
+    if (payload.lines !== undefined) {
+      await validateLines(client, companyId, payload.lines);
+    }
+
+    await assertPeriodOpen(client, companyId, effectiveDate);
+
+    const result = await JournalEntry.update(client, companyId, id, {
+      entry_date: payload.entry_date,
+      project_id: effectiveProjectId,
+      description: payload.description,
+      lines: payload.lines,
+    });
+
+    if (result.notFound) throw new ApiError(404, 'Journal entry not found');
+    if (result.notDraft) throw new ApiError(400, 'Only draft entries can be edited');
+
+    await verifyJournalEntry(client, id, 'في تحديث القيد');
+
+    const full = await JournalEntry.findById(companyId, id, client);
+    await client.query('COMMIT');
+    transactionStarted = false;
+    return full;
+  } catch (err) {
+    if (transactionStarted) {
+      try { await client.query('ROLLBACK'); } catch (e) { console.error('[journalEntry.update] ROLLBACK failed:', e.message); }
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+};
+
+// ═══════════════════════════════════════════════════════════════
+// SUBMIT (إرسال قيد للاعتماد عبر مركز الموافقات)
 // ═══════════════════════════════════════════════════════════════
 
 const submit = async (companyId, userId, id) => {
@@ -242,6 +337,7 @@ const submit = async (companyId, userId, id) => {
     const full = await JournalEntry.findById(companyId, id, client);
     await client.query('COMMIT');
     await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
+
     return {
       ...full,
       auto_approved: approvalOutcome.auto_approved,
@@ -256,77 +352,10 @@ const submit = async (companyId, userId, id) => {
 };
 
 // ═══════════════════════════════════════════════════════════════
-// UPDATE (draft فقط)
+// POST (ترحيل قيد)
 // ═══════════════════════════════════════════════════════════════
 
-const update = async (companyId, id, payload, userId = null) => {
-  const client = await pool.connect();
-  let transactionStarted = false;
-  try {
-    await client.query('BEGIN');
-    transactionStarted = true;
-    await setTenantContext(client, companyId, userId);
-
-    const pendingAr = await client.query(
-      `SELECT 1 FROM approval_requests
-       WHERE company_id = $1 AND entity_table = 'journal_entries' AND entity_id = $2 AND status = 'pending'
-       LIMIT 1`,
-      [companyId, id]
-    );
-    if (pendingAr.rowCount) {
-      throw new ApiError(400, 'لا يمكن تعديل أو حذف قيد قيد المراجعة في مركز الموافقات');
-    }
-
-    const currentRes = await client.query(
-      `SELECT entry_date, project_id FROM journal_entries WHERE id = $1 AND company_id = $2`,
-      [id, companyId]
-    );
-    if (!currentRes.rowCount) throw new ApiError(404, 'Journal entry not found');
-
-    const effectiveDate = payload.entry_date ?? currentRes.rows[0].entry_date;
-    const effectiveProjectId =
-      payload.project_id !== undefined
-        ? await assertValidProject(client, companyId, payload.project_id || null)
-        : currentRes.rows[0].project_id || null;
-
-    if (payload.lines !== undefined) {
-      await validateLines(client, companyId, payload.lines);
-    }
-    await assertPeriodOpen(client, companyId, effectiveDate);
-
-    const result = await JournalEntry.update(client, companyId, id, {
-      entry_date: payload.entry_date,
-      project_id: effectiveProjectId,
-      description: payload.description,
-      lines: payload.lines,
-    });
-
-    if (result.notFound) throw new ApiError(404, 'Journal entry not found');
-    if (result.notDraft) throw new ApiError(400, 'Only draft entries can be edited');
-
-    await verifyJournalEntry(client, id, 'في تحديث القيد');
-
-    const full = await JournalEntry.findById(companyId, id, client);
-
-    await client.query('COMMIT');
-    transactionStarted = false;
-    return full;
-  } catch (err) {
-    if (transactionStarted) {
-      try { await client.query('ROLLBACK'); }
-      catch (e) { console.error('[journalEntry.update] ROLLBACK failed:', e.message); }
-    }
-    throw err;
-  } finally {
-    client.release();
-  }
-};
-
-// ═══════════════════════════════════════════════════════════════
-// POST (ترحيل)
-// ═══════════════════════════════════════════════════════════════
-
-const post = async (companyId, id, userId) => {
+const post = async (companyId, id, userId = null) => {
   const client = await pool.connect();
   let transactionStarted = false;
   try {
@@ -349,15 +378,7 @@ const post = async (companyId, id, userId) => {
 
     await assertPeriodOpen(client, companyId, entry.entry_date);
 
-    await verifyJournalEntry(client, id, 'قبل الترحيل');
-
-    if (entry.source_type && !VALID_SOURCE_TYPES.includes(entry.source_type)) {
-      throw new ApiError(
-        400,
-        `Invalid source_type: '${entry.source_type}'. Allowed: ${VALID_SOURCE_TYPES.join(', ')}`
-      );
-    }
-
+    // إذا كان قيد يدوي، نتحقق من مركز الموافقات
     if (entry.source_type === 'manual') {
       if (entry.approval_request_id) {
         const arRes = await client.query(
@@ -369,6 +390,7 @@ const post = async (companyId, id, userId) => {
           throw new ApiError(400, `القيد اليدوي بانتظار الاعتماد في مركز الموافقات (الحالة: ${arStatus})`);
         }
       } else {
+        // لا يوجد طلب اعتماد، نرسله تلقائياً
         const sumRes = await client.query(
           `SELECT COALESCE(SUM(debit), 0)::numeric AS total_debit FROM journal_entry_lines WHERE journal_entry_id = $1`,
           [id]
@@ -389,16 +411,12 @@ const post = async (companyId, id, userId) => {
           },
           client
         );
+
         if (!approvalOutcome.auto_approved) {
           await client.query('COMMIT');
           transactionStarted = false;
           await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
-          return {
-            id,
-            status: 'pending_approval',
-            pending_approval: true,
-            approval_request: approvalOutcome.request,
-          };
+          return { ...entry, pending_approval: true, approval_request: approvalOutcome.request };
         }
       }
     }
@@ -413,8 +431,7 @@ const post = async (companyId, id, userId) => {
     return posted;
   } catch (err) {
     if (transactionStarted) {
-      try { await client.query('ROLLBACK'); }
-      catch (e) { console.error('[journalEntry.post] ROLLBACK failed:', e.message); }
+      try { await client.query('ROLLBACK'); } catch (e) { console.error('[journalEntry.post] ROLLBACK failed:', e.message); }
     }
     throw err;
   } finally {
@@ -423,7 +440,7 @@ const post = async (companyId, id, userId) => {
 };
 
 // ═══════════════════════════════════════════════════════════════
-// UNPOST (إلغاء الترحيل)
+// UNPOST (إلغاء ترحيل قيد)
 // ═══════════════════════════════════════════════════════════════
 
 const unpost = async (companyId, id, userId = null) => {
@@ -449,18 +466,17 @@ const unpost = async (companyId, id, userId = null) => {
 
     await assertPeriodOpen(client, companyId, entry.entry_date);
 
-    const result = await JournalEntry.unpost(client, companyId, id);
-    if (!result) {
+    const unposted = await JournalEntry.unpost(client, companyId, id, userId);
+    if (!unposted) {
       throw new ApiError(400, 'Entry not found or not posted');
     }
 
     await client.query('COMMIT');
     transactionStarted = false;
-    return result;
+    return unposted;
   } catch (err) {
     if (transactionStarted) {
-      try { await client.query('ROLLBACK'); }
-      catch (e) { console.error('[journalEntry.unpost] ROLLBACK failed:', e.message); }
+      try { await client.query('ROLLBACK'); } catch (e) { console.error('[journalEntry.unpost] ROLLBACK failed:', e.message); }
     }
     throw err;
   } finally {
@@ -469,10 +485,10 @@ const unpost = async (companyId, id, userId = null) => {
 };
 
 // ═══════════════════════════════════════════════════════════════
-// DELETE (draft فقط)
+// REMOVE (حذف قيد مسودة فقط)
 // ═══════════════════════════════════════════════════════════════
 
-const remove = async (companyId, id, userId = null) => {
+const remove = async (companyId, userId, id) => {
   const client = await pool.connect();
   let transactionStarted = false;
   try {
@@ -481,7 +497,8 @@ const remove = async (companyId, id, userId = null) => {
     await setTenantContext(client, companyId, userId);
 
     const lockRes = await client.query(
-      `SELECT id, status FROM journal_entries
+      `SELECT id, status
+       FROM journal_entries
        WHERE id = $1 AND company_id = $2
        FOR UPDATE`,
       [id, companyId]
@@ -517,6 +534,7 @@ const remove = async (companyId, id, userId = null) => {
        RETURNING id`,
       [id, companyId]
     );
+
     if (!del.rowCount) {
       throw new ApiError(409, 'فشل الحذف — قد يكون معدّلاً من عملية أخرى');
     }
@@ -526,8 +544,7 @@ const remove = async (companyId, id, userId = null) => {
     return { id, deleted: true };
   } catch (err) {
     if (transactionStarted) {
-      try { await client.query('ROLLBACK'); }
-      catch (e) { console.error('[journalEntry.remove] ROLLBACK failed:', e.message); }
+      try { await client.query('ROLLBACK'); } catch (e) { console.error('[journalEntry.remove] ROLLBACK failed:', e.message); }
     }
     throw err;
   } finally {
@@ -535,4 +552,15 @@ const remove = async (companyId, id, userId = null) => {
   }
 };
 
-module.exports = { create, update, post, unpost, remove, submit };
+// ═══════════════════════════════════════════════════════════════
+// Exports
+// ═══════════════════════════════════════════════════════════════
+
+module.exports = {
+  create,
+  update,
+  post,
+  unpost,
+  remove,
+  submit,
+};

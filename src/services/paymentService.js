@@ -14,23 +14,29 @@ const settingsService = require('./settingsService');
 const {
   round2,
   assertBalanced,
-  requireActiveAccounts,
+  requireActiveAccountsByRole, // ← محدّث
   verifyJournalEntry,
   buildPaymentLines,
   buildRefundLines,
   buildCreditApplyLines,
 } = require('./journalHelper');
-const { setTenantContext, resolveOrEnsureAccount, todayDb } = require('./treasury/treasuryHelper');
+const { setTenantContext, todayDb } = require('./treasury/treasuryHelper');
 const approvalEngine = require('./approvals/approvalEngineService');
+const { resolveAccount } = require('./accountResolver'); // ← جديد
 
 // ═══════════════════════════════════════════════════════════════
 // Helpers
 // ═══════════════════════════════════════════════════════════════
 
+/**
+ * تحديد الحساب المحاسبي للطرف (عميل/مورد) مع دعم الحسابات المخصصة
+ */
 async function resolvePartyAccountId(client, companyId, {
   partyType, // 'customer' | 'supplier'
+  entityId = null, // ← جديد: معرف العميل أو المورد
   counter_account_id = null,
 }) {
+  // 1. إذا تم تمرير حساب محاسبي محدد، نتحقق منه أولاً
   if (counter_account_id) {
     const chk = await client.query(
       `SELECT id FROM chart_of_accounts WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
@@ -40,154 +46,121 @@ async function resolvePartyAccountId(client, companyId, {
     return counter_account_id;
   }
 
-  const codes = partyType === 'customer' ? ['1120', '112'] : ['2110', '211'];
-  for (const code of codes) {
-    const r = await client.query(
-      `SELECT id, is_active FROM chart_of_accounts WHERE company_id = $1 AND code = $2 LIMIT 1`,
-      [companyId, code]
-    );
-    if (r.rowCount) {
-      if (!r.rows[0].is_active) throw new ApiError(400, `الحساب المحاسبي ${code} غير نشط`);
-      return r.rows[0].id;
-    }
-  }
+  // 2. استخدام accountResolver مع دعم الحسابات المخصصة
+  const roleKey = partyType === 'customer' ? 'ACCOUNTS_RECEIVABLE' : 'ACCOUNTS_PAYABLE';
+  const entity = entityId ? { type: partyType, id: entityId } : null;
 
-  return resolveOrEnsureAccount(client, companyId, partyType === 'customer'
-    ? { code: '1120', name: 'الذمم المدينة (العملاء)', accountType: 'asset', parentCode: '1100' }
-    : { code: '2110', name: 'الذمم الدائنة (الموردون)', accountType: 'liability', parentCode: '2100' }
-  );
+  return await resolveAccount(client, companyId, roleKey, entity);
 }
 
 /**
- * تحديد الصندوق أو الحساب البنكي + الوردية المفتوحة + فحص عدم السالب عند الصرف
+ * تحديد مصدر النقد/البنك مع دعم الحسابات المخصصة
  */
 async function resolveCashOrBankSource(client, companyId, {
-  method = 'cash',
+  method,
   cash_account_id = null,
   cash_register_id = null,
   bank_account_id = null,
   cash_register_shift_id = null,
-  user_branch_id = null,
-  direction = 'in', // 'in' | 'out'
-  amount = 0,
-  amountBase = 0,
-  enforceBalance = true,
-} = {}) {
-  const isBank = method === 'bank' || method === 'cheque';
+  userId,
+  direction,
+  amount,
+  amountBase,
+  enforceBalance = false,
+}) {
+  // 1. إذا كان نقدًا + صندوق محدد
+  if (method === 'cash' && cash_register_id) {
+    const cr = await client.query(
+      `SELECT id, account_id, opening_balance
+       FROM cash_registers
+       WHERE id = $1 AND company_id = $2 AND is_active = TRUE
+       FOR UPDATE`,
+      [cash_register_id, companyId]
+    );
+    if (!cr.rowCount) throw new ApiError(400, 'الصندوق غير موجود أو غير نشط');
 
-  // 1) مسار الحساب البنكي
-  if (isBank) {
-    let targetBankId = bank_account_id || null;
-    if (!targetBankId && !cash_account_id) {
-      const defBank = await client.query(
-        `SELECT id FROM bank_accounts
-         WHERE company_id = $1 AND is_active = TRUE
-         ORDER BY is_default DESC, created_at ASC
+    // فتح وردية إن لم تكن موجودة
+    let shiftId = cash_register_shift_id;
+    if (!shiftId) {
+      const openShift = await client.query(
+        `SELECT id FROM cash_register_shifts
+         WHERE cash_register_id = $1 AND company_id = $2 AND status = 'open'
          LIMIT 1`,
-        [companyId]
+        [cash_register_id, companyId]
       );
-      if (defBank.rowCount) targetBankId = defBank.rows[0].id;
-    }
-
-    if (targetBankId) {
-      const { account: bankAcc, currentBalance } = await BankAccount.lockAndGetBalance(
-        client, companyId, targetBankId
-      );
-      if (enforceBalance && direction === 'out' && currentBalance < Number(amount) - 0.01) {
-        throw new ApiError(
-          400,
-          `الرصيد البنكي غير كافٍ في "${bankAcc.account_name}" (المتاح: ${currentBalance}, المطلوب: ${amount})`
+      if (openShift.rowCount) {
+        shiftId = openShift.rows[0].id;
+      } else {
+        const balanceRes = await client.query(
+          `SELECT current_balance
+           FROM v_cash_register_balances
+           WHERE cash_register_id = $1`,
+          [cash_register_id]
         );
+        const shiftNumber = await NumberingService.next(client, companyId, 'cash_shift', {
+          prefix: 'SHF-',
+          pad: 5,
+        });
+        const newShift = await CashRegisterShift.create(client, companyId, {
+          cash_register_id,
+          shift_number: shiftNumber,
+          opened_by: userId,
+          opening_balance: round2(
+            balanceRes.rows[0]?.current_balance ?? cr.rows[0].opening_balance ?? 0
+          ),
+        });
+        shiftId = newShift.id;
       }
-      return {
-        cashAccountId: bankAcc.account_id,
-        cashRegisterId: null,
-        bankAccountId: bankAcc.id,
-        shiftId: null,
-      };
     }
 
-    if (cash_account_id) {
-      const check = await client.query(
-        `SELECT id FROM chart_of_accounts WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
-        [cash_account_id, companyId]
-      );
-      if (!check.rowCount) throw new ApiError(400, 'الحساب البنكي المحاسبي المحدد غير موجود أو غير نشط');
-      return { cashAccountId: cash_account_id, cashRegisterId: null, bankAccountId: null, shiftId: null };
+    if (enforceBalance && direction === 'out') {
+      const bal = await CashRegister.getBalance(client, companyId, cash_register_id);
+      if (bal < amount) throw new ApiError(400, `رصيد الصندوق (${bal}) لا يكفي للصرف (${amount})`);
     }
 
-    const bankSettingId = await settingsService.get(companyId, 'payment_bank_account_id', null, client);
-    if (bankSettingId) {
-      const chk = await client.query(
-        `SELECT id FROM chart_of_accounts WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
-        [bankSettingId, companyId]
-      );
-      if (chk.rowCount) return { cashAccountId: bankSettingId, cashRegisterId: null, bankAccountId: null, shiftId: null };
-    }
-
-    const accs = await requireActiveAccounts(client, companyId, ['1112'], 'في حساب البنك');
-    return { cashAccountId: accs['1112'], cashRegisterId: null, bankAccountId: null, shiftId: null };
+    return {
+      cashAccountId: cr.rows[0].account_id,
+      cashRegisterId: cash_register_id,
+      bankAccountId: null,
+      shiftId,
+    };
   }
 
-  // 2) مسار الصندوق النقدي
-  if (cash_account_id && !cash_register_id) {
-    const check = await client.query(
-      `SELECT id FROM chart_of_accounts WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
-      [cash_account_id, companyId]
+  // 2. إذا كان نقدًا بدون صندوق محدد → الصندوق الرئيسي
+  if (method === 'cash') {
+    const cashAccountId = await resolveAccount(client, companyId, 'CASH_MAIN');
+    return { cashAccountId, cashRegisterId: null, bankAccountId: null, shiftId: null };
+  }
+
+  // 3. إذا كان بنكًا محددًا
+  if (method === 'bank' && bank_account_id) {
+    const ba = await client.query(
+      `SELECT id, account_id, branch_id FROM bank_accounts WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
+      [bank_account_id, companyId]
     );
-    if (!check.rowCount) throw new ApiError(400, 'الحساب النقدي المحدد غير موجود أو غير نشط');
-    return { cashAccountId: cash_account_id, cashRegisterId: null, bankAccountId: null, shiftId: null };
-  }
+    if (!ba.rowCount) throw new ApiError(400, 'الحساب البنكي غير موجود أو غير نشط');
 
-  const resolvedReg = await CashRegister.resolveAccount(client, companyId, {
-    cash_register_id,
-    branch_id: user_branch_id,
-  });
-
-  const { register, currentBalance } = await CashRegister.lockAndGetBalance(
-    client, companyId, resolvedReg.id
-  );
-
-  if (enforceBalance && direction === 'out' && currentBalance < Number(amountBase) - 0.01) {
-    throw new ApiError(
-      400,
-      `رصيد الصندوق "${register.name}" غير كافٍ (المتاح: ${currentBalance}, المطلوب: ${amountBase})`
-    );
-  }
-
-  let shiftId = cash_register_shift_id || null;
-  if (shiftId) {
-    const shRes = await client.query(
-      `SELECT id, cash_register_id, status FROM cash_register_shifts
-       WHERE id = $1 AND company_id = $2`,
-      [shiftId, companyId]
-    );
-    if (!shRes.rowCount || shRes.rows[0].cash_register_id !== register.id || shRes.rows[0].status !== 'open') {
-      throw new ApiError(400, 'الوردية المحددة غير مفتوحة أو لا تتبع هذا الصندوق');
+    if (enforceBalance && direction === 'out') {
+      const bal = await BankAccount.getBalance(client, companyId, bank_account_id);
+      if (bal < amount) throw new ApiError(400, `رصيد البنك (${bal}) لا يكفي للصرف (${amount})`);
     }
-  } else {
-    const openShift = await CashRegisterShift.findOpenByRegister(client, companyId, register.id);
-    if (register.require_shift && enforceBalance && !openShift) {
-      throw new ApiError(400, `يجب فتح وردية على الصندوق "${register.name}" قبل تسجيل حركة نقدية`);
-    }
-    shiftId = openShift?.id || null;
+
+    return {
+      cashAccountId: ba.rows[0].account_id,
+      cashRegisterId: null,
+      bankAccountId: bank_account_id,
+      shiftId: null,
+    };
   }
 
-  return {
-    cashAccountId: register.account_id,
-    cashRegisterId: register.id,
-    bankAccountId: null,
-    shiftId,
-  };
+  // 4. Fallback: الحساب البنكي الافتراضي عبر accountResolver
+  const bankAccountId = await resolveAccount(client, companyId, 'BANK_DEFAULT');
+  return { cashAccountId: bankAccountId, cashRegisterId: null, bankAccountId: null, shiftId: null };
 }
 
-async function getInvoiceRate(client, companyId, invoiceId) {
+async function getInvoiceRate(client, invoiceId, companyId) {
   const r = await client.query(
-    `SELECT COALESCE(so.exchange_rate, po.exchange_rate, i.exchange_rate, 1)::numeric AS rate
-     FROM invoices i
-     LEFT JOIN sales_orders so ON so.id = i.reference_id AND i.reference_type = 'sales_order'
-     LEFT JOIN purchase_orders po ON po.id = i.reference_id AND i.reference_type = 'purchase_order'
-     WHERE i.id = $1 AND i.company_id = $2`,
+    `SELECT exchange_rate FROM invoices WHERE id = $1 AND company_id = $2`,
     [invoiceId, companyId]
   );
   return r.rowCount ? Number(r.rows[0].rate) : 1;
@@ -204,7 +177,6 @@ async function generateVoucherNumber(client, companyId, type) {
   return NumberingService.next(client, companyId, seqName);
 }
 
-
 async function _submitPaymentToEngine(client, companyId, userId, payment) {
   let branchId = null;
   if (payment.cash_register_id) {
@@ -216,6 +188,7 @@ async function _submitPaymentToEngine(client, companyId, userId, payment) {
   }
 
   const baseAmt = round2(Number(payment.amount) * Number(payment.exchange_rate || 1));
+
   const outcome = await approvalEngine.submitDocument(
     companyId,
     userId,
@@ -246,6 +219,7 @@ async function _submitPaymentToEngine(client, companyId, userId, payment) {
   }
   return outcome;
 }
+
 /**
  * ترحيل القيد المحاسبي + الحركة البنكية (إن كان بنكياً) عند تأكيد السند
  */
@@ -295,13 +269,7 @@ async function postPaymentEffects(client, companyId, userId, payment, lines, ent
   }
 
   await client.query(
-    `UPDATE payments
-     SET status = 'confirmed',
-         journal_entry_id = $1,
-         bank_transaction_id = COALESCE($2, bank_transaction_id),
-         confirmed_by = $3,
-         confirmed_at = NOW()
-     WHERE id = $4 AND company_id = $5`,
+    `UPDATE payments SET status = 'confirmed', journal_entry_id = $1, bank_transaction_id = COALESCE($2, bank_transaction_id), confirmed_by = $3, confirmed_at = NOW() WHERE id = $4 AND company_id = $5`,
     [je.id, bankTransactionId, userId, payment.id, companyId]
   );
 
@@ -312,142 +280,315 @@ async function postPaymentEffects(client, companyId, userId, payment, lines, ent
 // 1) سداد فاتورة بيع (receive)
 // ═══════════════════════════════════════════════════════════════
 
+
 const createForInvoice = async (companyId, userId, payload) => {
   const client = await pool.connect();
   let transactionStarted = false;
+
   try {
+    // =====================================================
+    // 1. بدء المعاملة وضبط سياق الشركة
+    // =====================================================
     await client.query('BEGIN');
     transactionStarted = true;
+
     await setTenantContext(client, companyId, userId);
 
-    if (payload.idempotency_key) {
-      const dup = await client.query(
-        `SELECT id, invoice_id FROM payments WHERE company_id = $1 AND idempotency_key = $2`,
-        [companyId, payload.idempotency_key]
-      );
-      if (dup.rowCount) {
-        const p = await Payment.findById(client, companyId, dup.rows[0].id);
-        const inv = dup.rows[0].invoice_id ? await Invoice.findById(companyId, dup.rows[0].invoice_id) : null;
-        await client.query('COMMIT');
-        transactionStarted = false;
-        return { payment: p, invoice: inv };
-      }
+    // =====================================================
+    // 2. استخراج البيانات
+    // =====================================================
+    const {
+      invoice_id,
+      amount,
+      payment_date,
+      method = 'cash',
+      reference,
+      external_reference,
+      description,
+      cash_account_id,
+      cash_register_id,
+      bank_account_id,
+      cash_register_shift_id,
+      exchange_rate,
+      autoConfirm = true,
+      idempotency_key,
+    } = payload;
+
+    // =====================================================
+    // 3. التحقق من الفاتورة
+    // =====================================================
+    const inv = await Invoice.findById(
+      client,
+      companyId,
+      invoice_id
+    );
+
+    if (!inv) {
+      throw new ApiError(404, 'Invoice not found');
     }
 
-    const invRes = await client.query(
-      `SELECT * FROM invoices WHERE id = $1 AND company_id = $2 FOR UPDATE`,
-      [payload.invoice_id, companyId]
+    if (
+      inv.invoice_type !== 'sale' &&
+      inv.invoice_type !== 'sales'
+    ) {
+      throw new ApiError(400, 'Invoice is not a sales invoice');
+    }
+
+    if (inv.status === 'cancelled') {
+      throw new ApiError(400, 'Invoice is cancelled');
+    }
+
+    // =====================================================
+    // 4. التحقق من المبلغ
+    // =====================================================
+    const amt = round2(Number(amount));
+
+    if (!Number.isFinite(amt) || amt <= 0) {
+      throw new ApiError(400, 'Amount must be > 0');
+    }
+
+    // لا نعتمد على Boolean("false") لأنها ترجع true
+    const shouldAutoConfirm = autoConfirm === true;
+
+    // =====================================================
+    // 5. تحديد سعر الصرف
+    // =====================================================
+    const requestedRate = Number(exchange_rate);
+
+    const invRate =
+      Number.isFinite(requestedRate) && requestedRate > 0
+        ? requestedRate
+        : Number(inv.exchange_rate || 1);
+
+    if (!Number.isFinite(invRate) || invRate <= 0) {
+      throw new ApiError(400, 'Invalid exchange rate');
+    }
+
+    const amountBase = round2(amt * invRate);
+
+    // =====================================================
+    // 6. تحديد مصدر استلام المبلغ
+    // =====================================================
+    const source = await resolveCashOrBankSource(
+      client,
+      companyId,
+      {
+        method,
+        cash_account_id: cash_account_id || null,
+        cash_register_id: cash_register_id || null,
+        bank_account_id: bank_account_id || null,
+        cash_register_shift_id: cash_register_shift_id || null,
+        userId,
+
+        direction: 'in',
+        amount: amt,
+        amountBase,
+
+        enforceBalance: shouldAutoConfirm,
+      }
     );
-    const inv = invRes.rows[0];
-    if (!inv) throw new ApiError(404, 'Invoice not found');
-    if (inv.invoice_type !== 'sales') throw new ApiError(400, 'Use createForPurchaseInvoice for purchase invoices');
-    if (inv.status === 'cancelled') throw new ApiError(400, 'Invoice is cancelled');
-    if (inv.status === 'paid') throw new ApiError(400, 'Invoice is already paid');
 
-    const amount = Number(payload.amount);
-    if (!Number.isFinite(amount) || amount <= 0) throw new ApiError(400, 'Amount must be > 0');
+    // =====================================================
+    // 7. تحديد حساب العميل
+    // =====================================================
+    const partyAccountId = await resolvePartyAccountId(
+      client,
+      companyId,
+      {
+        partyType: 'customer',
+        entityId: inv.customer_id,
+      }
+    );
 
-    const remaining = round2(Number(inv.total) - Number(inv.paid_amount));
-    if (amount > remaining + 0.01) throw new ApiError(400, `Amount exceeds remaining balance (${remaining})`);
+    // =====================================================
+    // 8. إنشاء رقم سند القبض
+    // =====================================================
+    const voucherNumber = await generateVoucherNumber(
+      client,
+      companyId,
+      'receive'
+    );
 
-    const invRate = await getInvoiceRate(client, companyId, inv.id);
-    const amountBase = round2(amount * invRate);
-    const autoConfirm = payload.auto_confirm !== false;
+    // =====================================================
+    // 9. إنشاء سجل الدفعة
+    // =====================================================
+    const payment = await Payment.create(
+      client,
+      companyId,
+      {
+        invoice_id: inv.id,
+        customer_id: inv.customer_id || null,
 
-    const method = payload.method || 'cash';
-    const source = await resolveCashOrBankSource(client, companyId, {
-      method,
-      cash_account_id: payload.cash_account_id || null,
-      cash_register_id: payload.cash_register_id || null,
-      bank_account_id: payload.bank_account_id || null,
-      cash_register_shift_id: payload.cash_register_shift_id || null,
-      user_branch_id: payload.user_branch_id || null,
-      direction: 'in',
-      amount,
-      amountBase,
-      enforceBalance: autoConfirm,
-    });
+        cash_register_id: source.cashRegisterId,
+        bank_account_id: source.bankAccountId,
+        cash_register_shift_id: source.shiftId,
 
-    const partyAccountId = await resolvePartyAccountId(client, companyId, { partyType: 'customer' });
-    const voucherNumber = await generateVoucherNumber(client, companyId, 'receive');
+        counter_account_id: partyAccountId,
 
-    const payment = await Payment.create(client, companyId, {
-      invoice_id: inv.id,
-      customer_id: inv.customer_id || null,
-      cash_register_id: source.cashRegisterId,
-      bank_account_id: source.bankAccountId,
-      cash_register_shift_id: source.shiftId,
-      counter_account_id: partyAccountId,
-      payment_type: 'receive',
-      amount,
-      currency_id: inv.currency_id,
-      exchange_rate: invRate,
-      payment_date: payload.payment_date || (await todayDb(client)),
-      method,
-      reference: payload.reference || null,
-      external_reference: payload.external_reference || null,
-      description: payload.description || `دفعة فاتورة ${inv.invoice_number}`,
-      voucher_number: voucherNumber,
-      idempotency_key: payload.idempotency_key || null,
-      status: 'draft',
-      created_by: userId,
-    });
+        payment_type: 'receive',
 
+        amount: amt,
+        currency_id: inv.currency_id,
+        exchange_rate: invRate,
+
+        payment_date:
+          payment_date || (await todayDb(client)),
+
+        method,
+
+        reference: reference || null,
+        external_reference: external_reference || null,
+
+        description:
+          description || `دفعة فاتورة ${inv.invoice_number}`,
+
+        voucher_number: voucherNumber,
+        idempotency_key: idempotency_key || null,
+
+        status: 'draft',
+        created_by: userId,
+      }
+    );
+
+    // =====================================================
+    // 10. اعتماد الدفعة وترحيل آثارها المحاسبية
+    // =====================================================
     let updatedInv = inv;
-    if (autoConfirm) {
+
+    if (shouldAutoConfirm) {
       const lines = buildPaymentLines({
-        accounts: { cashAccountId: source.cashAccountId, partyAccountId },
+        accounts: {
+          cashAccountId: source.cashAccountId,
+          partyAccountId,
+        },
+
         amount: amountBase,
         direction: 'receive',
+
         reference: inv.invoice_number,
-        description: `دفعة فاتورة ${inv.invoice_number}`,
+
+        description:
+          description || `دفعة فاتورة ${inv.invoice_number}`,
       });
-      await postPaymentEffects(client, companyId, userId, payment, lines, `دفعة فاتورة ${inv.invoice_number}`);
-      updatedInv = await Invoice.updatePaidAmount(client, inv.id);
+
+      // ترحيل القيد وتحديث حركة الصندوق أو البنك
+      await postPaymentEffects(
+        client,
+        companyId,
+        userId,
+        payment,
+        lines,
+        description || `دفعة فاتورة ${inv.invoice_number}`
+      );
+
+      // تحديث المبلغ المدفوع في الفاتورة
+      updatedInv = await Invoice.updatePaidAmount(
+        client,
+        inv.id
+      );
     }
 
-    const fullPayment = await Payment.findById(client, companyId, payment.id);
+    // =====================================================
+    // 11. جلب بيانات الدفعة النهائية
+    // =====================================================
+    const fullPayment = await Payment.findById(
+      client,
+      companyId,
+      payment.id
+    );
+
+    // =====================================================
+    // 12. تأكيد المعاملة
+    // =====================================================
     await client.query('COMMIT');
     transactionStarted = false;
 
-    if (autoConfirm) {
+    // =====================================================
+    // 13. إرسال إشعار بعد نجاح المعاملة
+    // =====================================================
+    try {
+      const notifyClient = await pool.connect();
+
       try {
-        const notifyClient = await pool.connect();
-        try {
-          await Notification.create(notifyClient, {
-            companyId,
+        await setTenantContext(
+          notifyClient,
+          companyId,
+          userId
+        );
+
+        await Notification.create(
+          notifyClient,
+          companyId,
+          {
             type: 'payment_received',
-            title: `دفعة مستلمة: ${voucherNumber}`,
-            message: `استلمت ${amount} على الفاتورة ${inv.invoice_number}.`,
-            metadata: {
-              payment_id: payment.id,
-              invoice_id: inv.id,
-              cash_register_id: source.cashRegisterId,
-              bank_account_id: source.bankAccountId,
-              amount,
-            },
+
+            title:
+              `تم استلام دفعة — ${inv.invoice_number}`,
+
+            body:
+              `المبلغ: ${amt} — ${description || ''}`,
+
+            entity_type: 'payment',
+            entity_id: payment.id,
+
+            cash_register_id: source.cashRegisterId,
+            bank_account_id: source.bankAccountId,
+
+            amount: amt,
+          },
+          {
             referenceType: 'payment',
             referenceId: payment.id,
             uniqueKey: `payment_received:${payment.id}`,
-          });
-        } finally {
-          notifyClient.release();
-        }
-      } catch (e) {
-        console.error('[payment] notification failed:', e.message);
+          }
+        );
+
+      } finally {
+        notifyClient.release();
+      }
+
+    } catch (notificationError) {
+      console.error(
+        '[payment] notification failed:',
+        notificationError.message
+      );
+    }
+
+    // =====================================================
+    // 14. إرجاع النتيجة
+    // =====================================================
+    return {
+      payment: fullPayment,
+      invoice: updatedInv,
+    };
+
+  } catch (err) {
+
+    // =====================================================
+    // 15. التراجع عند حدوث خطأ
+    // =====================================================
+    if (transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error(
+          '[payment] rollback failed:',
+          rollbackError.message
+        );
       }
     }
 
-    return { payment: fullPayment, invoice: updatedInv };
-  } catch (err) {
-    if (transactionStarted) {
-      try { await client.query('ROLLBACK'); } catch (_) {}
-    }
     throw err;
+
   } finally {
+
+    // =====================================================
+    // 16. تحرير الاتصال
+    // =====================================================
     client.release();
   }
 };
+
 
 // ═══════════════════════════════════════════════════════════════
 // 2) دفع فاتورة شراء (pay)
@@ -461,54 +602,53 @@ const createForPurchaseInvoice = async (companyId, userId, payload) => {
     transactionStarted = true;
     await setTenantContext(client, companyId, userId);
 
-    if (payload.idempotency_key) {
-      const dup = await client.query(
-        `SELECT id, invoice_id FROM payments WHERE company_id = $1 AND idempotency_key = $2`,
-        [companyId, payload.idempotency_key]
-      );
-      if (dup.rowCount) {
-        const p = await Payment.findById(client, companyId, dup.rows[0].id);
-        const inv = dup.rows[0].invoice_id ? await Invoice.findById(companyId, dup.rows[0].invoice_id) : null;
-        await client.query('COMMIT');
-        transactionStarted = false;
-        return { payment: p, invoice: inv };
-      }
+    const {
+      invoice_id,
+      amount,
+      payment_date,
+      method = 'cash',
+      reference,
+      external_reference,
+      description,
+      cash_account_id,
+      cash_register_id,
+      bank_account_id,
+      cash_register_shift_id,
+      exchange_rate,
+      autoConfirm = true,
+    } = payload;
+
+    const inv = await Invoice.findById(client, companyId, invoice_id);
+    if (!inv) throw new ApiError(404, 'Invoice not found');
+    if (inv.invoice_type !== 'purchase' && inv.invoice_type !== 'purchases') {
+      throw new ApiError(400, 'Invoice is not a purchase invoice');
     }
-
-    const invRes = await client.query(
-      `SELECT * FROM invoices WHERE id = $1 AND company_id = $2 AND invoice_type = 'purchase' FOR UPDATE`,
-      [payload.invoice_id, companyId]
-    );
-    const inv = invRes.rows[0];
-    if (!inv) throw new ApiError(404, 'Purchase invoice not found');
     if (inv.status === 'cancelled') throw new ApiError(400, 'Invoice is cancelled');
-    if (inv.status === 'paid') throw new ApiError(400, 'Invoice is already paid');
 
-    const amount = Number(payload.amount);
-    if (!Number.isFinite(amount) || amount <= 0) throw new ApiError(400, 'Amount must be > 0');
+    const amt = round2(amount);
+    if (!Number.isFinite(amt) || amt <= 0) throw new ApiError(400, 'Amount must be > 0');
 
-    const remaining = round2(Number(inv.total) - Number(inv.paid_amount));
-    if (amount > remaining + 0.01) throw new ApiError(400, `Amount exceeds remaining balance (${remaining})`);
+    const invRate = Number(exchange_rate) > 0 ? Number(exchange_rate) : Number(inv.exchange_rate || 1);
+    const amountBase = round2(amt * invRate);
 
-    const invRate = await getInvoiceRate(client, companyId, inv.id);
-    const amountBase = round2(amount * invRate);
-    const autoConfirm = payload.auto_confirm !== false;
-
-    const method = payload.method || 'cash';
     const source = await resolveCashOrBankSource(client, companyId, {
       method,
-      cash_account_id: payload.cash_account_id || null,
-      cash_register_id: payload.cash_register_id || null,
-      bank_account_id: payload.bank_account_id || null,
-      cash_register_shift_id: payload.cash_register_shift_id || null,
-      user_branch_id: payload.user_branch_id || null,
+      cash_account_id: cash_account_id || null,
+      cash_register_id: cash_register_id || null,
+      bank_account_id: bank_account_id || null,
+      cash_register_shift_id: cash_register_shift_id || null,
+      userId,
       direction: 'out',
-      amount,
+      amount: amt,
       amountBase,
-      enforceBalance: autoConfirm,
+      enforceBalance: Boolean(autoConfirm),
     });
 
-    const partyAccountId = await resolvePartyAccountId(client, companyId, { partyType: 'supplier' });
+    const partyAccountId = await resolvePartyAccountId(client, companyId, {
+      partyType: 'supplier',
+      entityId: inv.supplier_id, // ← تم إضافة entityId
+    });
+
     const voucherNumber = await generateVoucherNumber(client, companyId, 'pay');
 
     const payment = await Payment.create(client, companyId, {
@@ -549,7 +689,6 @@ const createForPurchaseInvoice = async (companyId, userId, payload) => {
     const fullPayment = await Payment.findById(client, companyId, payment.id);
     await client.query('COMMIT');
     transactionStarted = false;
-
     return { payment: fullPayment, invoice: updatedInv };
   } catch (err) {
     if (transactionStarted) {
@@ -569,7 +708,6 @@ const createManualPayment = async (companyId, userId, payload) => {
   const client = await pool.connect();
   let transactionStarted = false;
   let approvalOutcome = null;
-
   try {
     await client.query('BEGIN');
     transactionStarted = true;
@@ -609,7 +747,6 @@ const createManualPayment = async (companyId, userId, payload) => {
       cash_register_id,
       bank_account_id,
       cash_register_shift_id,
-      user_branch_id,
       exchange_rate = 1,
       auto_confirm = true,
     } = payload;
@@ -633,12 +770,10 @@ const createManualPayment = async (companyId, userId, payload) => {
       );
       if (!s.rowCount) throw new ApiError(400, 'Supplier not found or inactive');
     }
-    if (!customer_id && !supplier_id && !counter_account_id) {
-      throw new ApiError(400, 'يجب تحديد العميل أو المورد أو الحساب المحاسبي المقابل (counter_account_id)');
-    }
 
     const partyAccountId = await resolvePartyAccountId(client, companyId, {
       partyType: payment_type === 'receive' ? 'customer' : 'supplier',
+      entityId: payment_type === 'receive' ? customer_id : supplier_id, // ← تم إضافة entityId
       counter_account_id,
     });
 
@@ -651,7 +786,7 @@ const createManualPayment = async (companyId, userId, payload) => {
       cash_register_id: cash_register_id || null,
       bank_account_id: bank_account_id || null,
       cash_register_shift_id: cash_register_shift_id || null,
-      user_branch_id: user_branch_id || null,
+      userId,
       direction: payment_type === 'receive' ? 'in' : 'out',
       amount: amt,
       amountBase,
@@ -687,7 +822,6 @@ const createManualPayment = async (companyId, userId, payload) => {
     });
 
     let journalEntryId = null;
-
     if (auto_confirm) {
       approvalOutcome = await _submitPaymentToEngine(client, companyId, userId, payment);
       if (approvalOutcome.auto_approved) {
@@ -804,7 +938,7 @@ const approve = async (companyId, userId, id) => {
   }
 };
 
-const reject = async (companyId, userId, id, reason = null) => {
+const reject = async (companyId, userId, id, reason) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -884,6 +1018,7 @@ const confirm = async (companyId, userId, id) => {
       cash_register_id: payment.cash_register_id,
       bank_account_id: payment.bank_account_id,
       cash_register_shift_id: payment.cash_register_shift_id,
+      userId,
       direction: isIn ? 'in' : 'out',
       amount: payment.amount,
       amountBase,
@@ -897,35 +1032,31 @@ const confirm = async (companyId, userId, id) => {
 
     const partyAccountId = payment.counter_account_id || await resolvePartyAccountId(client, companyId, {
       partyType: isIn ? 'customer' : 'supplier',
+      entityId: isIn ? payment.customer_id : payment.supplier_id, // ← تم إضافة entityId
     });
 
     const lines = payment.payment_type === 'refund'
-      ? buildRefundLines({ accounts: { cashAccountId: source.cashAccountId, partyAccountId }, amount: amountBase, reference: payment.voucher_number })
-      : buildPaymentLines({
-          accounts: { cashAccountId: source.cashAccountId, partyAccountId },
-          amount: amountBase,
-          direction: isIn ? 'receive' : 'pay',
-          reference: payment.voucher_number,
-          description: payment.description || payment.voucher_number,
-        });
+      ? buildRefundLines({ accounts: { cashAccountId: source.cashAccountId, partyAccountId }, amount: amountBase, direction: 'out', reference: payment.voucher_number, description: payment.description })
+      : buildPaymentLines({ accounts: { cashAccountId: source.cashAccountId, partyAccountId }, amount: amountBase, direction: isIn ? 'receive' : 'pay', reference: payment.voucher_number, description: payment.description });
 
-    await postPaymentEffects(
+    const effects = await postPaymentEffects(
       client,
       companyId,
       userId,
       payment,
       lines,
-      payment.description || `سند ${payment.voucher_number}`
+      `تأكيد سند ${isIn ? 'قبض' : 'صرف'} — ${payment.description || payment.voucher_number}`
     );
-
-    if (payment.invoice_id) {
-      await Invoice.updatePaidAmount(client, payment.invoice_id);
-    }
 
     const full = await Payment.findById(client, companyId, id);
     await client.query('COMMIT');
     started = false;
-    return full;
+
+    if (approvalOutcome) {
+      await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
+    }
+
+    return { ...full, journal_entry_id: effects.journal_entry_id };
   } catch (err) {
     if (started) try { await client.query('ROLLBACK'); } catch (_) {}
     throw err;
@@ -934,7 +1065,7 @@ const confirm = async (companyId, userId, id) => {
   }
 };
 
-const cancel = async (companyId, userId, id, reason = null) => {
+const cancel = async (companyId, userId, id, reason) => {
   const client = await pool.connect();
   let started = false;
   try {
@@ -959,38 +1090,21 @@ const cancel = async (companyId, userId, id, reason = null) => {
     }
 
     if (payment.status === 'confirmed') {
-      const amountBase = round2(Number(payment.amount) * Number(payment.exchange_rate || 1));
-      // إذا كان سند قبض مؤكداً، نتأكد أن إلغاءه لا يجعل الصندوق/البنك سالباً
-      if (payment.payment_type === 'receive') {
-        if (payment.cash_register_id) {
-          const { currentBalance } = await CashRegister.lockAndGetBalance(client, companyId, payment.cash_register_id);
-          if (currentBalance < amountBase - 0.01) {
-            throw new ApiError(400, `لا يمكن إلغاء سند القبض لأن رصيد الصندوق (${currentBalance}) سيصبح سالباً`);
-          }
-        } else if (payment.bank_account_id) {
-          const { currentBalance } = await BankAccount.lockAndGetBalance(client, companyId, payment.bank_account_id);
-          if (currentBalance < Number(payment.amount) - 0.01) {
-            throw new ApiError(400, `لا يمكن إلغاء سند القبض لأن رصيد البنك (${currentBalance}) سيصبح سالباً`);
-          }
-        }
-      }
-
+      // عكس القيد المحاسبي
       if (payment.journal_entry_id) {
         const original = await JournalEntry.findById(companyId, payment.journal_entry_id, client);
-        if (!original || !original.lines?.length) {
-          throw new ApiError(409, 'تعذر العثور على القيد المحاسبي الأصلي للسند لعكسه');
-        }
-        const reversedLines = original.lines.map((l) => ({
+        const reversedLines = (original.lines || []).map((l) => ({
           account_id: l.account_id,
-          debit: Number(l.credit),
-          credit: Number(l.debit),
-          description: `إلغاء سند ${payment.voucher_number || ''} — ${l.description || ''}`,
+          cost_center_id: l.cost_center_id || null,
+          debit: Number(l.credit) || 0,
+          credit: Number(l.debit) || 0,
+          description: `عكس — ${l.description || ''}`,
         }));
         assertBalanced(reversedLines, 'في عكس السند');
 
         const reverse = await JournalEntry.create(client, companyId, {
           entry_date: await todayDb(client),
-          description: `إلغاء سند ${payment.voucher_number || payment.id}`,
+          description: `عكس سند ${payment.voucher_number || ''}`,
           source_type: 'adjustment',
           source_id: payment.id,
           created_by: userId,
@@ -1000,54 +1114,55 @@ const cancel = async (companyId, userId, id, reason = null) => {
         await JournalEntry.post(client, companyId, reverse.id, userId);
       }
 
+      // عكس الحركة البنكية
       if (payment.bank_transaction_id) {
-        const btxRes = await client.query(
-          `SELECT * FROM bank_account_transactions WHERE id = $1 AND company_id = $2`,
-          [payment.bank_transaction_id, companyId]
-        );
-        if (btxRes.rowCount && btxRes.rows[0].movement_stage !== 'reversed') {
-          const btx = btxRes.rows[0];
-          const revNum = await NumberingService.next(client, companyId, 'bank_transaction', { prefix: 'BNK-', pad: 5 });
+        const btx = await client.query(`SELECT * FROM bank_transactions WHERE id = $1`, [payment.bank_transaction_id]);
+        if (btx.rowCount) {
+          const txNum = await NumberingService.next(client, companyId, 'bank_transaction', {
+            prefix: 'BNK-',
+            pad: 5,
+          });
           await BankTransaction.create(client, companyId, {
-            bank_account_id: btx.bank_account_id,
-            transaction_number: revNum,
+            bank_account_id: payment.bank_account_id,
+            transaction_number: txNum,
             transaction_date: await todayDb(client),
-            transaction_type: 'adjustment',
-            direction: btx.direction === 'in' ? 'out' : 'in',
-            amount: btx.amount,
-            currency_id: btx.currency_id,
-            exchange_rate: btx.exchange_rate,
-            counter_account_id: btx.counter_account_id,
-            source_type: 'payment',
+            transaction_type: btx.rows[0].transaction_type === 'receipt' ? 'payment' : 'receipt',
+            direction: btx.rows[0].direction === 'in' ? 'out' : 'in',
+            amount: payment.amount,
+            currency_id: payment.currency_id,
+            exchange_rate: payment.exchange_rate || 1,
+            counter_account_id: payment.counter_account_id || null,
+            source_type: 'adjustment',
             source_id: payment.id,
             movement_stage: 'reversed',
-            reversal_of_id: btx.id,
+            reversal_of_id: btx.rows[0].id,
             status: 'posted',
             description: `عكس حركة سند ${payment.voucher_number || ''}`,
             created_by: userId,
             posted_by: userId,
           });
-          // عكس جميع التوزيعات النشطة لهذا السند
-          const allocations = await client.query(
-            `SELECT id FROM payment_allocations
-              WHERE payment_id = $1 AND company_id = $2 AND status = 'active'`,
-            [id, companyId]
-          );
+        }
+      }
 
-          for (const alloc of allocations.rows) {
-            await client.query(
-              `SELECT public.fn_reverse_payment_allocation($1, $2, $3)`,
-              [alloc.id, userId, `إلغاء السند ${payment.voucher_number}`]
-            );
-          }
-          await client.query(
-            `UPDATE bank_account_transactions SET movement_stage = 'reversed', cancelled_by = $1, cancelled_at = NOW() WHERE id = $2`,
-            [userId, btx.id]
-          );
+      // عكس جميع التوزيعات النشطة لهذا السند
+      const allocations = await client.query(
+        `SELECT id FROM payment_allocations WHERE payment_id = $1 AND company_id = $2 AND status = 'active'`,
+        [id, companyId]
+      );
+      for (const alloc of allocations.rows) {
+        await client.query(
+          `UPDATE payment_allocations SET status = 'reversed', reversed_by = $1, reversed_at = NOW(), reversal_reason = $2 WHERE id = $3`,
+          [userId, reason || 'إلغاء السند', alloc.id]
+        );
+        // تحديث الفاتورة المتأثرة
+        const allocData = await client.query(`SELECT invoice_id, allocated_amount FROM payment_allocations WHERE id = $1`, [alloc.id]);
+        if (allocData.rowCount && allocData.rows[0].invoice_id) {
+          await Invoice.updatePaidAmount(client, allocData.rows[0].invoice_id, companyId);
         }
       }
     }
 
+    // إلغاء طلب الموافقة إن وُجد
     if (payment.approval_request_id) {
       await client.query(
         `UPDATE approval_request_steps SET status = 'cancelled', is_active_step = FALSE
@@ -1062,23 +1177,21 @@ const cancel = async (companyId, userId, id, reason = null) => {
     }
 
     await client.query(
-      `UPDATE payments
-       SET status = 'cancelled', cancelled_by = $1, cancelled_at = NOW(), cancel_reason = $2
+      `UPDATE payments SET status = 'cancelled', cancelled_by = $1, cancelled_at = NOW(), cancel_reason = $2
        WHERE id = $3 AND company_id = $4`,
       [userId, reason, id, companyId]
     );
 
-   
-    // استخدم:
+    // تحديث الفواتير المتأثرة
     const affectedInvoices = await client.query(
       `SELECT DISTINCT invoice_id FROM payment_allocations
-        WHERE payment_id = $1 AND company_id = $2 AND status = 'reversed'
-        AND invoice_id IS NOT NULL`,
+       WHERE payment_id = $1 AND company_id = $2 AND status = 'reversed' AND invoice_id IS NOT NULL`,
       [id, companyId]
     );
     for (const inv of affectedInvoices.rows) {
       await Invoice.updatePaidAmount(client, inv.invoice_id, companyId);
     }
+
     if (payment.invoice_id) {
       await Invoice.updatePaidAmount(client, payment.invoice_id, companyId);
     }
@@ -1110,46 +1223,49 @@ const refundToCustomer = async (companyId, userId, payload) => {
     const {
       customer_id,
       amount,
-      return_id,
+      payment_date,
       method = 'cash',
       reference,
+      description,
+      return_ref,
       cash_account_id,
       cash_register_id,
       bank_account_id,
       cash_register_shift_id,
-      user_branch_id,
+      auto_confirm = true,
     } = payload;
+
+    if (!customer_id) throw new ApiError(400, 'Customer is required for refund');
+    const c = await client.query(
+      `SELECT id FROM customers WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
+      [customer_id, companyId]
+    );
+    if (!c.rowCount) throw new ApiError(400, 'Customer not found or inactive');
 
     const amt = round2(amount);
     if (!Number.isFinite(amt) || amt <= 0) throw new ApiError(400, 'Amount must be > 0');
 
-    const cust = await client.query(
-      `SELECT id FROM customers WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
-      [customer_id, companyId]
-    );
-    if (!cust.rowCount) throw new ApiError(400, 'Customer not found or inactive');
+    // التحقق من رصيد العميل
+    const credit = await Payment.getCustomerCredit(client, companyId, customer_id);
+    if (amt > credit + 0.01) {
+      throw new ApiError(400, `Refund amount (${amt}) exceeds customer credit (${credit})`);
+    }
 
+    // التحقق من المرتجع إن وُجد
     let returnRef = null;
-    if (return_id) {
-      const ret = await client.query(
-        `SELECT id, return_number, total, status, customer_id
-         FROM returns
-         WHERE id = $1 AND company_id = $2 AND return_type = 'sale'`,
-        [return_id, companyId]
+    if (return_ref) {
+      returnRef = await client.query(
+        `SELECT * FROM customer_returns WHERE return_number = $1 AND company_id = $2 AND status = 'approved' LIMIT 1`,
+        [return_ref, companyId]
       );
-      if (!ret.rowCount) throw new ApiError(404, 'Return not found');
-      returnRef = ret.rows[0];
-      if (returnRef.customer_id !== customer_id) throw new ApiError(400, 'Return does not belong to this customer');
-      if (returnRef.status !== 'confirmed') throw new ApiError(400, 'Return must be confirmed before refund');
+      if (!returnRef.rowCount) throw new ApiError(404, 'Return reference not found or not approved');
+      returnRef = returnRef.rows[0];
 
       const refundedRes = await client.query(
-        `SELECT COALESCE(SUM(amount), 0)::numeric AS refunded
-         FROM payments
-         WHERE company_id = $1 AND status = 'confirmed'
-           AND refund_of_payment_id IS NULL
-           AND payment_type = 'refund'
-           AND notes LIKE '%' || $2 || '%'`,
-        [companyId, returnRef.return_number]
+        `SELECT COALESCE(SUM(amount), 0) AS refunded FROM payments
+         WHERE company_id = $1 AND customer_id = $2 AND payment_type = 'refund'
+         AND notes LIKE '%'|| $3|| '%'`,
+        [companyId, customer_id, returnRef.return_number]
       );
       const remainingReturn = round2(Number(returnRef.total) - Number(refundedRes.rows[0].refunded));
       if (amt > remainingReturn + 0.01) {
@@ -1157,28 +1273,27 @@ const refundToCustomer = async (companyId, userId, payload) => {
       }
     }
 
-    const credit = await Payment.getCustomerCredit(client, companyId, customer_id);
-    if (amt > credit + 0.01) {
-      throw new ApiError(400, `Refund amount (${amt}) exceeds customer credit (${credit})`);
-    }
-
-    const partyAccountId = await resolvePartyAccountId(client, companyId, { partyType: 'customer' });
     const source = await resolveCashOrBankSource(client, companyId, {
       method,
       cash_account_id: cash_account_id || null,
       cash_register_id: cash_register_id || null,
       bank_account_id: bank_account_id || null,
       cash_register_shift_id: cash_register_shift_id || null,
-      user_branch_id: user_branch_id || null,
+      userId,
       direction: 'out',
       amount: amt,
       amountBase: amt,
-      enforceBalance: true,
+      enforceBalance: Boolean(auto_confirm),
+    });
+
+    const partyAccountId = await resolvePartyAccountId(client, companyId, {
+      partyType: 'customer',
+      entityId: customer_id, // ← تم إضافة entityId
     });
 
     const voucherNumber = await generateVoucherNumber(client, companyId, 'pay');
-    const currencyId = await getCompanyBaseCurrencyId(client, companyId);
-    const pDate = payload.payment_date || (await todayDb(client));
+    const currencyId = payload.currency_id || (await getCompanyBaseCurrencyId(client, companyId));
+    const pDate = payment_date || (await todayDb(client));
 
     const payment = await Payment.create(client, companyId, {
       invoice_id: null,
@@ -1194,31 +1309,35 @@ const refundToCustomer = async (companyId, userId, payload) => {
       method,
       reference: reference || null,
       voucher_number: voucherNumber,
-      description: returnRef ? `استرداد لمرتجع ${returnRef.return_number}` : 'استرداد لعميل',
-      notes: returnRef ? `refund for return ${returnRef.return_number}` : null,
+      description: returnRef ? `استرداد لمرتجع ${returnRef.return_number}` : (description || 'استرداد نقدي لعميل'),
+      notes: returnRef ? returnRef.return_number : null,
       status: 'draft',
       created_by: userId,
     });
 
-    const lines = buildRefundLines({
-      accounts: { cashAccountId: source.cashAccountId, partyAccountId },
-      amount: amt,
-      reference: returnRef ? returnRef.return_number : voucherNumber,
-    });
-
-    const effects = await postPaymentEffects(
-      client,
-      companyId,
-      userId,
-      payment,
-      lines,
-      `استرداد نقدي لعميل ${returnRef ? `— مرتجع ${returnRef.return_number}` : ''} (${voucherNumber})`
-    );
+    let effects = null;
+    if (auto_confirm) {
+      const lines = buildRefundLines({
+        accounts: { cashAccountId: source.cashAccountId, partyAccountId },
+        amount: amt,
+        direction: 'out',
+        reference: voucherNumber,
+        description: payment.description,
+      });
+      effects = await postPaymentEffects(
+        client,
+        companyId,
+        userId,
+        payment,
+        lines,
+        `استرداد نقدي لعميل ${returnRef ? `— مرتجع ${returnRef.return_number}` : ''} (${voucherNumber})`
+      );
+    }
 
     const fullPayment = await Payment.findById(client, companyId, payment.id);
     await client.query('COMMIT');
     transactionStarted = false;
-    return { payment: fullPayment, journal_entry_id: effects.journal_entry_id };
+    return { payment: fullPayment, journal_entry_id: effects?.journal_entry_id };
   } catch (err) {
     if (transactionStarted) try { await client.query('ROLLBACK'); } catch (_) {}
     throw err;
@@ -1240,25 +1359,27 @@ const applyCreditToInvoice = async (companyId, userId, payload) => {
     await setTenantContext(client, companyId, userId);
 
     const { invoice_id, amount } = payload;
+    if (!invoice_id) throw new ApiError(400, 'invoice_id is required');
+
+    const inv = await Invoice.findById(client, companyId, invoice_id);
+    if (!inv) throw new ApiError(404, 'Invoice not found');
+    if (inv.invoice_type !== 'sale' && inv.invoice_type !== 'sales') {
+      throw new ApiError(400, 'Invoice is not a sales invoice');
+    }
+
     const amt = round2(amount);
     if (!Number.isFinite(amt) || amt <= 0) throw new ApiError(400, 'Amount must be > 0');
 
-    const invRes = await client.query(
-      `SELECT * FROM invoices WHERE id = $1 AND company_id = $2 FOR UPDATE`,
-      [invoice_id, companyId]
-    );
-    const inv = invRes.rows[0];
-    if (!inv) throw new ApiError(404, 'Invoice not found');
-    if (inv.status === 'paid' || inv.status === 'cancelled') throw new ApiError(400, 'Invoice cannot receive credit');
-    if (!inv.customer_id) throw new ApiError(400, 'Invoice has no customer');
-
-    const remaining = round2(Number(inv.total) - Number(inv.paid_amount));
-    if (amt > remaining + 0.01) throw new ApiError(400, `Amount exceeds remaining balance (${remaining})`);
-
     const credit = await Payment.getCustomerCredit(client, companyId, inv.customer_id);
-    if (amt > credit + 0.01) throw new ApiError(400, `Amount (${amt}) exceeds customer credit (${credit})`);
+    if (amt > credit + 0.01) {
+      throw new ApiError(400, `Apply amount (${amt}) exceeds customer credit (${credit})`);
+    }
 
-    const partyAccountId = await resolvePartyAccountId(client, companyId, { partyType: 'customer' });
+    const partyAccountId = await resolvePartyAccountId(client, companyId, {
+      partyType: 'customer',
+      entityId: inv.customer_id, // ← تم إضافة entityId
+    });
+
     const voucherNumber = await generateVoucherNumber(client, companyId, 'receive');
     const today = await todayDb(client);
 
@@ -1282,8 +1403,8 @@ const applyCreditToInvoice = async (companyId, userId, payload) => {
       amount: amt,
       reference: inv.invoice_number,
     });
-
     await postPaymentEffects(client, companyId, userId, payment, lines, `تخصيص رصيد - ${inv.invoice_number}`);
+
     const updatedInv = await Invoice.updatePaidAmount(client, invoice_id);
     const fullPayment = await Payment.findById(client, companyId, payment.id);
 
@@ -1327,12 +1448,18 @@ const remove = async (companyId, userId, id) => {
     transactionStarted = false;
     return { id, deleted: true };
   } catch (err) {
-    if (transactionStarted) try { await client.query('ROLLBACK'); } catch (_) {}
+    if (transactionStarted) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
     throw err;
   } finally {
     client.release();
   }
 };
+
+// ═══════════════════════════════════════════════════════════════
+// Exports
+// ═══════════════════════════════════════════════════════════════
 
 module.exports = {
   createForInvoice,

@@ -1,4 +1,5 @@
 // services/treasury/treasuryReportService.js
+const ApiError = require('../../errors/ApiError');
 const { withTenantRead, round2 } = require('./treasuryHelper');
 
 const getDashboardSummary = async (companyId) => {
@@ -9,7 +10,8 @@ const getDashboardSummary = async (companyId) => {
               COALESCE(SUM(vb.current_balance), 0)::numeric AS total_balance
        FROM cash_registers cr
        JOIN currencies c ON c.id = cr.currency_id
-       LEFT JOIN v_cash_register_balances vb ON vb.cash_register_id = cr.id
+       LEFT JOIN v_cash_register_balances vb
+         ON vb.cash_register_id = cr.id AND vb.company_id = cr.company_id
        WHERE cr.company_id = $1 AND cr.is_active = TRUE
        GROUP BY c.id, c.code, c.symbol`,
       [companyId]
@@ -21,7 +23,8 @@ const getDashboardSummary = async (companyId) => {
               COALESCE(SUM(vb.current_balance), 0)::numeric AS total_balance
        FROM bank_accounts ba
        JOIN currencies c ON c.id = ba.currency_id
-       LEFT JOIN v_bank_account_balances vb ON vb.bank_account_id = ba.id
+       LEFT JOIN v_bank_account_balances vb
+         ON vb.bank_account_id = ba.id AND vb.company_id = ba.company_id
        WHERE ba.company_id = $1 AND ba.is_active = TRUE
        GROUP BY c.id, c.code, c.symbol`,
       [companyId]
@@ -57,7 +60,7 @@ const getLiquidityReport = async (companyId) => {
       `SELECT vb.*, c.code AS currency_code, c.symbol AS currency_symbol, b.name AS branch_name
        FROM v_cash_register_balances vb
        JOIN currencies c ON c.id = vb.currency_id
-       LEFT JOIN branches b ON b.id = vb.branch_id
+       LEFT JOIN branches b ON b.id = vb.branch_id AND b.company_id = vb.company_id
        WHERE vb.company_id = $1
        ORDER BY c.code, vb.name`,
       [companyId]
@@ -67,7 +70,7 @@ const getLiquidityReport = async (companyId) => {
       `SELECT vb.*, c.code AS currency_code, c.symbol AS currency_symbol, b.name AS branch_name
        FROM v_bank_account_balances vb
        JOIN currencies c ON c.id = vb.currency_id
-       LEFT JOIN branches b ON b.id = vb.branch_id
+       LEFT JOIN branches b ON b.id = vb.branch_id AND b.company_id = vb.company_id
        WHERE vb.company_id = $1
        ORDER BY c.code, vb.bank_name, vb.account_name`,
       [companyId]
@@ -83,7 +86,7 @@ const getLiquidityReport = async (companyId) => {
         grand_total: 0,
       };
       totalsByCurrency[r.currency_code].cash_total = round2(
-        totalsByCurrency[r.currency_code].cash_total + Number(r.current_balance)
+        totalsByCurrency[r.currency_code].cash_total + Number(r.current_balance || 0)
       );
     }
     for (const b of banks.rows) {
@@ -95,7 +98,7 @@ const getLiquidityReport = async (companyId) => {
         grand_total: 0,
       };
       totalsByCurrency[b.currency_code].bank_total = round2(
-        totalsByCurrency[b.currency_code].bank_total + Number(b.current_balance)
+        totalsByCurrency[b.currency_code].bank_total + Number(b.current_balance || 0)
       );
     }
     for (const key of Object.keys(totalsByCurrency)) {
@@ -112,6 +115,10 @@ const getLiquidityReport = async (companyId) => {
 };
 
 const getShiftVariancesReport = async (companyId, { cash_register_id, date_from, date_to } = {}) => {
+  if (date_from && date_to && date_from > date_to) {
+    throw new ApiError(400, 'تاريخ البداية (date_from) يجب أن يكون أقل من أو يساوي تاريخ النهاية (date_to)');
+  }
+
   return withTenantRead(companyId, async (client) => {
     const params = [companyId];
     const conds = ['s.company_id = $1', "s.status IN ('pending_review', 'closed')"];
@@ -133,11 +140,11 @@ const getShiftVariancesReport = async (companyId, { cash_register_id, date_from,
       `SELECT s.*, cr.name AS cash_register_name, c.code AS currency_code,
               uo.name AS opened_by_name, uc.name AS closed_by_name, ur.name AS reviewed_by_name
        FROM cash_register_shifts s
-       JOIN cash_registers cr ON cr.id = s.cash_register_id
+       JOIN cash_registers cr ON cr.id = s.cash_register_id AND cr.company_id = s.company_id
        JOIN currencies c ON c.id = cr.currency_id
-       LEFT JOIN users uo ON uo.id = s.opened_by
-       LEFT JOIN users uc ON uc.id = s.closed_by
-       LEFT JOIN users ur ON ur.id = s.reviewed_by
+       LEFT JOIN users uo ON uo.id = s.opened_by AND uo.company_id = s.company_id
+       LEFT JOIN users uc ON uc.id = s.closed_by AND uc.company_id = s.company_id
+       LEFT JOIN users ur ON ur.id = s.reviewed_by AND ur.company_id = s.company_id
        WHERE ${conds.join(' AND ')}
        ORDER BY s.closed_at DESC`,
       params

@@ -49,14 +49,43 @@ const list = async (companyId, filters = {}) => {
   });
 };
 
-const create = async (companyId, userId, payload) => {
+const create = async (companyId, userId, payload = {}) => {
   if (!payload.title || !String(payload.title).trim()) {
     throw new ApiError(400, 'عنوان الطلب الإداري مطلوب');
+  }
+
+  const rawAmount = payload.amount ?? 0;
+  if (!Number.isFinite(Number(rawAmount)) || Number(rawAmount) < 0) {
+    throw new ApiError(400, 'قيمة الطلب الإداري غير صالحة');
   }
 
   const outcomeRef = { value: null };
 
   const createdRow = await withTenantTx(companyId, userId, async (client) => {
+    if (payload.branch_id) {
+      const b = await client.query(
+        `SELECT id FROM branches WHERE id = $1 AND company_id = $2 LIMIT 1`,
+        [payload.branch_id, companyId]
+      );
+      if (!b.rowCount) throw new ApiError(400, 'الفرع المحدد غير موجود في هذه الشركة');
+    }
+
+    if (payload.department_id) {
+      const d = await client.query(
+        `SELECT id FROM departments WHERE id = $1 AND company_id = $2 LIMIT 1`,
+        [payload.department_id, companyId]
+      );
+      if (!d.rowCount) throw new ApiError(400, 'القسم المحدد غير موجود في هذه الشركة');
+    }
+
+    if (payload.currency_id) {
+      const cur = await client.query(
+        `SELECT id FROM currencies WHERE id = $1 LIMIT 1`,
+        [payload.currency_id]
+      );
+      if (!cur.rowCount) throw new ApiError(400, 'العملة المحددة غير موجودة');
+    }
+
     const reqNum = await NumberingService.next(client, companyId, 'custom_request', {
       prefix: 'REQ-',
       pad: 5,
@@ -76,7 +105,7 @@ const create = async (companyId, userId, payload) => {
         payload.category || 'general',
         String(payload.title).trim(),
         payload.description || null,
-        round2(payload.amount || 0),
+        round2(rawAmount),
         payload.currency_id || null,
         payload.branch_id || null,
         payload.department_id || null,

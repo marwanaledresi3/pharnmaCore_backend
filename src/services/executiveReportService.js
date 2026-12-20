@@ -32,25 +32,32 @@ async function trialBalance(companyId, { date_from, date_to, cost_center_id = nu
 // ═══════════════════════════════════════════════════════════════
 // 2) قائمة الدخل
 // ═══════════════════════════════════════════════════════════════
-async function incomeStatement(companyId, { date_from, date_to, cost_center_id = null }, client = pool) {
+async function incomeStatement(companyId, { from_date, to_date, cost_center_id = null }, client = pool) {
   const r = await client.query(
     `SELECT * FROM fn_rpt_income_statement($1, $2::date, $3::date, $4::uuid)`,
-    [companyId, date_from, date_to, cost_center_id || null]
+    [companyId, from_date, to_date, cost_center_id || null]
   );
 
   const revenues = r.rows.filter((x) => ['revenue', 'income'].includes(x.account_type));
-  const expenses = r.rows.filter((x) => !['revenue', 'income'].includes(x.account_type));
+  const cogs = r.rows.filter((x) => x.account_type === 'cogs');
+  const expenses = r.rows.filter((x) => !['revenue', 'income', 'cogs'].includes(x.account_type));
 
   const total_revenue = round2(revenues.reduce((s, x) => s + Number(x.net_amount), 0));
+  const total_cogs = round2(cogs.reduce((s, x) => s + Number(x.net_amount), 0));
   const total_expense = round2(expenses.reduce((s, x) => s + Number(x.net_amount), 0));
 
   return {
+    from_date,
+    to_date,
     revenues,
+    cogs,
     expenses,
-    summary: {
+    totals: {
       total_revenue,
+      total_cogs,
+      gross_profit: round2(total_revenue - total_cogs),
       total_expense,
-      net_profit: round2(total_revenue - total_expense),
+      net_profit: round2(total_revenue - total_cogs - total_expense),
     },
   };
 }
@@ -197,8 +204,12 @@ async function inventoryValuation(companyId, { warehouse_id, item_type, expiring
     params
   );
 
-  const total_value = round2(r.rows.reduce((s, x) => s + Number(x.total_value), 0));
-  return { items: r.rows, total_value };
+  const totals = {
+    total_value: round2(r.rows.reduce((s, x) => s + Number(x.total_value), 0)),
+    total_quantity: round2(r.rows.reduce((s, x) => s + Number(x.quantity), 0)),
+    batches_count: new Set(r.rows.map((x) => x.batch_id)).size,
+  };
+  return { rows: r.rows, totals };
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -212,14 +223,15 @@ async function executiveKpi(companyId, client = pool) {
   return r.rows[0] || null;
 }
 
+
 module.exports = {
-  trialBalance,
-  incomeStatement,
-  agingReport,
-  costCentersPnl,
-  manufacturingVariance,
-  projectsSummary,
-  serviceContractsProfitability,
-  inventoryValuation,
-  executiveKpi,
+  getExecutiveKpis: executiveKpi,
+  getTrialBalance: trialBalance,
+  getIncomeStatement: incomeStatement,
+  getAgingReport: agingReport,
+  getCostCentersPnl: costCentersPnl,
+  getInventoryValuation: inventoryValuation,
+  getManufacturingCostVariance: manufacturingVariance,
+  getProjectsProfitability: projectsSummary,
+  getServicesProfitability: serviceContractsProfitability,
 };

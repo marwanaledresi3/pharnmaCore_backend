@@ -311,6 +311,14 @@ class Company {
       checked_at: new Date().toISOString(),
     };
   }
+
+  static async deleteAccount(companyId, ownerUserId, client = pool) {
+    const r = await client.query(
+      `SELECT public.fn_delete_company_account($1, $2) AS deleted`,
+      [companyId, ownerUserId]
+    );
+    return Boolean(r.rows[0]?.deleted);
+  }
 }
 
 module.exports = Company;

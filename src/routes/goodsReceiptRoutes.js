@@ -8,6 +8,7 @@ const {
 } = require('../middlewares/authMiddleware');
 const validate = require('../middlewares/validateMiddleware');
 const { body, param, query } = require('express-validator');
+const asyncHandler = require('../utils/asyncHandler');
 
 router.use(authenticate, requireCompany);
 
@@ -237,7 +238,7 @@ router.get(
   authorize('goods_receipts.view'),
   [param('id').isUUID()],
   validate,
-  ctrl.getOne
+  ctrl.getById
 );
 
 // ═══════════════════════════════════════════════════════════════
@@ -297,6 +298,78 @@ router.post(
   [param('id').isUUID()],
   validate,
   ctrl.confirm
+);
+
+// ═══════════════════════════════════════════════════════════════
+// POST /goods-receipts/:id/return — إرجاع بضاعة
+// ═══════════════════════════════════════════════════════════════
+/**
+ * @swagger
+ * /goods-receipts/{id}/return:
+ *   post:
+ *     summary: إرجاع بضاعة من إذن استلام مؤكد
+ *     tags: [GoodsReceipts]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [items]
+ *             properties:
+ *               return_date: { type: string, format: date }
+ *               reason: { type: string, maxLength: 500 }
+ *               items:
+ *                 type: array
+ *                 minItems: 1
+ *                 items:
+ *                   type: object
+ *                   required: [product_id, quantity, unit_price]
+ *                   properties:
+ *                     product_id: { type: string, format: uuid }
+ *                     batch_id: { type: string, format: uuid, nullable: true }
+ *                     quantity: { type: number, exclusiveMinimum: 0 }
+ *                     unit_price: { type: number, minimum: 0 }
+ *                     tax_rate: { type: number, minimum: 0, maximum: 100 }
+ *     responses:
+ *       200:
+ *         description: تم إرجاع البضاعة
+ *       400:
+ *         description: الإذن غير مؤكد أو الكمية/الدفعة غير صالحة
+ *       404:
+ *         description: إذن الاستلام غير موجود
+ */
+router.post(
+  '/:id/return',
+  authorize('goods_receipts.cancel'),
+  [
+    param('id').isUUID(),
+    body('return_date').optional().isISO8601(),
+    body('reason').optional({ nullable: true }).isString().trim().isLength({ max: 500 }),
+    body('items').isArray({ min: 1 }),
+    body('items.*.product_id').isUUID(),
+    body('items.*.batch_id').optional({ nullable: true }).isUUID(),
+    body('items.*.quantity').isFloat({ gt: 0 }),
+    body('items.*.unit_price').isFloat({ min: 0 }),
+    body('items.*.tax_rate').optional().isFloat({ min: 0, max: 100 }),
+  ],
+  validate,
+  asyncHandler(async (req, res) => {
+    const data = await ctrl.returnGoods(
+      req.user.company_id,
+      req.user.id,
+      req.params.id,
+      req.body
+    );
+    res.json({ success: true, data });
+  })
 );
 
 // ═══════════════════════════════════════════════════════════════

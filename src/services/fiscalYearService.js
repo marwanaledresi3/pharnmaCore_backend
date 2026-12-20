@@ -4,14 +4,35 @@ const ApiError = require('../errors/ApiError');
 const FiscalYear = require('../models/FiscalYear');
 const { setTenantContext } = require('./treasury/treasuryHelper');
 
-// ═══════════════════════════════════════════════════════════════
-// ثوابت
-// ═══════════════════════════════════════════════════════════════
 const ALLOWED_LOCK_STATES = new Set(['open', 'locked']);
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-// ═══════════════════════════════════════════════════════════════
-// أدوات مساعدة
-// ═══════════════════════════════════════════════════════════════
+function parseIsoDateOnly(value, label = 'التاريخ') {
+  if (value === null || value === undefined) {
+    throw new ApiError(400, `${label} مطلوب`);
+  }
+  const raw = value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
+  const match = ISO_DATE_RE.exec(raw);
+  if (!match) {
+    throw new ApiError(400, `صيغة التاريخ يجب أن تكون YYYY-MM-DD في (${label})`);
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const utcDate = new Date(Date.UTC(year, month - 1, day));
+
+  if (
+    utcDate.getUTCFullYear() !== year ||
+    utcDate.getUTCMonth() !== month - 1 ||
+    utcDate.getUTCDate() !== day
+  ) {
+    throw new ApiError(400, `التاريخ غير موجود أو غير صالح في (${label}): ${raw}`);
+  }
+
+  return { iso: raw, date: utcDate, year, month, day };
+}
+
 function mapPgFiscalError(err) {
   if (err instanceof ApiError) return err;
 
@@ -33,7 +54,8 @@ function mapPgFiscalError(err) {
     err.code === 'P0001' ||
     msg.includes('draft journal entries') ||
     msg.includes('already closed') ||
-    msg.includes('Cannot post journal entry')
+    msg.includes('Cannot post journal entry') ||
+    msg.includes('RETAINED_EARNINGS')
   ) {
     return new ApiError(400, msg || 'تعذر إتمام عملية السنة أو الفترة المالية');
   }
@@ -42,23 +64,16 @@ function mapPgFiscalError(err) {
 }
 
 function validateDateRange(startDate, endDate, label = 'النطاق الزمني') {
-  if (!startDate || !endDate) {
-    throw new ApiError(400, `تاريخ البداية وتاريخ النهاية مطلوبان لـ (${label})`);
-  }
-  const s = new Date(startDate);
-  const e = new Date(endDate);
-  if (Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) {
-    throw new ApiError(400, `صيغة التاريخ غير صالحة في (${label})`);
-  }
-  if (e < s) {
+  const start = parseIsoDateOnly(startDate, `بداية ${label}`);
+  const end = parseIsoDateOnly(endDate, `نهاية ${label}`);
+  if (end.date < start.date) {
     throw new ApiError(400, `تاريخ النهاية يجب أن يكون مساوياً أو لاحقاً لتاريخ البداية في (${label})`);
   }
-  return { start: s, end: e };
+  return { start: start.date, end: end.date, startIso: start.iso, endIso: end.iso };
 }
 
 function buildMonthlyPeriods(startDateStr, endDateStr) {
-  const start = new Date(`${String(startDateStr).slice(0, 10)}T00:00:00Z`);
-  const end = new Date(`${String(endDateStr).slice(0, 10)}T00:00:00Z`);
+  const { start, end } = validateDateRange(startDateStr, endDateStr, 'السنة المالية');
 
   const periods = [];
   let cursor = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), 1));
@@ -71,12 +86,11 @@ function buildMonthlyPeriods(startDateStr, endDateStr) {
     const pStart = monthStart < start ? start : monthStart;
     const pEnd = monthEnd > end ? end : monthEnd;
 
-    const fmt = (d) => d.toISOString().slice(0, 10);
     periods.push({
       period_no: periodNo,
       name: `${pStart.getUTCFullYear()}-${String(pStart.getUTCMonth() + 1).padStart(2, '0')}`,
-      start_date: fmt(pStart),
-      end_date: fmt(pEnd),
+      start_date: pStart.toISOString().slice(0, 10),
+      end_date: pEnd.toISOString().slice(0, 10),
       status: 'open',
     });
 
@@ -104,7 +118,11 @@ function normalizePeriods(rawPeriods, fiscalYear) {
       throw new ApiError(400, `اسم الفترة (name) مطلوب في ${label}`);
     }
 
-    const { start: pStart, end: pEnd } = validateDateRange(p.start_date, p.end_date, label);
+    const { start: pStart, end: pEnd, startIso, endIso } = validateDateRange(
+      p.start_date,
+      p.end_date,
+      label
+    );
     if (pStart < fyStart || pEnd > fyEnd) {
       throw new ApiError(400, `يجب أن تقع تواريخ ${label} ضمن حدود السنة المالية`);
     }
@@ -117,8 +135,8 @@ function normalizePeriods(rawPeriods, fiscalYear) {
     return {
       period_no: periodNo,
       name: String(p.name).trim(),
-      start_date: String(p.start_date).slice(0, 10),
-      end_date: String(p.end_date).slice(0, 10),
+      start_date: startIso,
+      end_date: endIso,
       status,
     };
   });
@@ -141,9 +159,6 @@ async function runInTenantTx(companyId, userId, exec) {
   }
 }
 
-// ═══════════════════════════════════════════════════════════════
-// قراءة
-// ═══════════════════════════════════════════════════════════════
 async function list(companyId, filters = {}) {
   return FiscalYear.listYears(companyId, filters);
 }
@@ -154,9 +169,6 @@ async function getById(companyId, id) {
   return year;
 }
 
-// ═══════════════════════════════════════════════════════════════
-// إنشاء سنة — برقم فقط (DB function)
-// ═══════════════════════════════════════════════════════════════
 async function createFiscalYear(companyId, userId, year) {
   const yr = Number(year);
   if (!Number.isInteger(yr) || yr < 1900 || yr > 9999) {
@@ -178,15 +190,14 @@ async function createFiscalYear(companyId, userId, year) {
     );
 
     const fyId = r.rows[0]?.fy_id;
-    if (!fyId) return null;
+    if (!fyId) {
+      throw new ApiError(500, 'تعذر إنشاء السنة المالية من قاعدة البيانات');
+    }
 
     return FiscalYear.findYearById(companyId, fyId, client);
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// إنشاء سنة مخصصة (فترات يدوية أو شهرية تلقائية)
-// ═══════════════════════════════════════════════════════════════
 async function createCustomFiscalYear(companyId, userId, payload = {}) {
   if (!String(payload.code || '').trim()) {
     throw new ApiError(400, 'رمز السنة المالية (code) مطلوب');
@@ -194,7 +205,7 @@ async function createCustomFiscalYear(companyId, userId, payload = {}) {
   if (!String(payload.name || '').trim()) {
     throw new ApiError(400, 'اسم السنة المالية (name) مطلوب');
   }
-  validateDateRange(payload.start_date, payload.end_date, 'السنة المالية');
+  const range = validateDateRange(payload.start_date, payload.end_date, 'السنة المالية');
 
   const status = payload.status || 'open';
   if (!FiscalYear.VALID_FISCAL_YEAR_STATUSES.includes(status)) {
@@ -207,8 +218,8 @@ async function createCustomFiscalYear(companyId, userId, payload = {}) {
       {
         code: String(payload.code).trim(),
         name: String(payload.name).trim(),
-        start_date: String(payload.start_date).slice(0, 10),
-        end_date: String(payload.end_date).slice(0, 10),
+        start_date: range.startIso,
+        end_date: range.endIso,
         status,
       },
       client
@@ -226,9 +237,6 @@ async function createCustomFiscalYear(companyId, userId, payload = {}) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// تحديث سنة
-// ═══════════════════════════════════════════════════════════════
 async function updateFiscalYear(companyId, userId, id, payload = {}) {
   return runInTenantTx(companyId, userId, async (client) => {
     const existing = await FiscalYear.lockById(companyId, id, client);
@@ -239,7 +247,7 @@ async function updateFiscalYear(companyId, userId, id, payload = {}) {
 
     const effectiveStart = payload.start_date !== undefined ? payload.start_date : existing.start_date;
     const effectiveEnd = payload.end_date !== undefined ? payload.end_date : existing.end_date;
-    validateDateRange(effectiveStart, effectiveEnd, 'السنة المالية');
+    const range = validateDateRange(effectiveStart, effectiveEnd, 'السنة المالية');
 
     const patch = {};
     if (payload.code !== undefined) {
@@ -250,12 +258,8 @@ async function updateFiscalYear(companyId, userId, id, payload = {}) {
       if (!String(payload.name).trim()) throw new ApiError(400, 'اسم السنة المالية لا يمكن أن يكون فارغاً');
       patch.name = String(payload.name).trim();
     }
-    if (payload.start_date !== undefined) {
-      patch.start_date = String(payload.start_date).slice(0, 10);
-    }
-    if (payload.end_date !== undefined) {
-      patch.end_date = String(payload.end_date).slice(0, 10);
-    }
+    if (payload.start_date !== undefined) patch.start_date = range.startIso;
+    if (payload.end_date !== undefined) patch.end_date = range.endIso;
 
     if (!Object.keys(patch).length) {
       throw new ApiError(400, 'لا توجد حقول للتحديث');
@@ -265,9 +269,6 @@ async function updateFiscalYear(companyId, userId, id, payload = {}) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// إضافة فترات
-// ═══════════════════════════════════════════════════════════════
 async function addPeriods(companyId, userId, fiscalYearId, rawPeriods = []) {
   if (!Array.isArray(rawPeriods) || rawPeriods.length === 0) {
     throw new ApiError(400, 'يجب تمرير مصفوفة فترات محاسبية (periods)');
@@ -286,75 +287,29 @@ async function addPeriods(companyId, userId, fiscalYearId, rawPeriods = []) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// توليد الفترات الشهرية لسنة مالية موجودة
-// يرفض التوليد إذا كانت هناك أي فترات موجودة مسبقاً
-// ═══════════════════════════════════════════════════════════════
 async function generatePeriods(companyId, userId, fiscalYearId) {
   return runInTenantTx(companyId, userId, async (client) => {
-    // قفل السنة لمنع عمليتي توليد متزامنتين
-    const year = await FiscalYear.lockById(
-      companyId,
-      fiscalYearId,
-      client
-    );
-
-    if (!year) {
-      throw new ApiError(404, 'السنة المالية غير موجودة');
-    }
-
+    const year = await FiscalYear.lockById(companyId, fiscalYearId, client);
+    if (!year) throw new ApiError(404, 'السنة المالية غير موجودة');
     if (year.status === 'closed') {
-      throw new ApiError(
-        400,
-        'لا يمكن توليد فترات لسنة مالية مغلقة'
-      );
+      throw new ApiError(400, 'لا يمكن توليد فترات لسنة مالية مغلقة');
     }
 
-    // التأكد من عدم وجود أي فترات سابقة
-    const existingPeriods = await FiscalYear.listPeriods(
-      companyId,
-      fiscalYearId,
-      client
-    );
-
+    const existingPeriods = await FiscalYear.listPeriods(companyId, fiscalYearId, client);
     if (existingPeriods.length > 0) {
-      throw new ApiError(
-        409,
-        'لا يمكن توليد الفترات؛ السنة المالية تحتوي بالفعل على فترات محاسبية'
-      );
+      throw new ApiError(409, 'لا يمكن توليد الفترات؛ السنة المالية تحتوي بالفعل على فترات محاسبية');
     }
 
-    // التوليد وفق تاريخ بداية ونهاية السنة
-    const monthlyPeriods = buildMonthlyPeriods(
-      year.start_date,
-      year.end_date
-    );
-
+    const monthlyPeriods = buildMonthlyPeriods(year.start_date, year.end_date);
     if (monthlyPeriods.length === 0) {
-      throw new ApiError(
-        400,
-        'تعذر توليد الفترات المحاسبية لهذه السنة'
-      );
+      throw new ApiError(400, 'تعذر توليد الفترات المحاسبية لهذه السنة');
     }
 
-    await FiscalYear.createPeriods(
-      companyId,
-      fiscalYearId,
-      monthlyPeriods,
-      client
-    );
-
-    return FiscalYear.findYearById(
-      companyId,
-      fiscalYearId,
-      client
-    );
+    await FiscalYear.createPeriods(companyId, fiscalYearId, monthlyPeriods, client);
+    return FiscalYear.findYearById(companyId, fiscalYearId, client);
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// قفل/فتح فترة — open ↔ locked فقط (transitionPeriodStatus)
-// ═══════════════════════════════════════════════════════════════
 async function setPeriodStatus(companyId, userId, periodId, nextStatus) {
   if (!ALLOWED_LOCK_STATES.has(nextStatus)) {
     throw new ApiError(
@@ -380,15 +335,10 @@ async function setPeriodStatus(companyId, userId, periodId, nextStatus) {
   });
 }
 
-// alias للتوافق
 async function setPeriodLockState(companyId, userId, periodId, targetStatus) {
   return setPeriodStatus(companyId, userId, periodId, targetStatus);
 }
 
-// ═══════════════════════════════════════════════════════════════
-// إغلاق فترة — المسار الوحيد المسموح للإغلاق
-// يستدعي fn_close_accounting_period (ينشئ القيود اللازمة)
-// ═══════════════════════════════════════════════════════════════
 async function closePeriod(companyId, userId, periodId) {
   return runInTenantTx(companyId, userId, async (client) => {
     const lockRes = await client.query(
@@ -397,9 +347,7 @@ async function closePeriod(companyId, userId, periodId) {
         FOR UPDATE`,
       [periodId, companyId]
     );
-    if (!lockRes.rowCount) {
-      throw new ApiError(404, 'الفترة المحاسبية غير موجودة');
-    }
+    if (!lockRes.rowCount) throw new ApiError(404, 'الفترة المحاسبية غير موجودة');
     if (lockRes.rows[0].status === 'closed') {
       throw new ApiError(400, 'الفترة المحاسبية مغلقة مسبقاً');
     }
@@ -409,9 +357,6 @@ async function closePeriod(companyId, userId, periodId) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// إغلاق سنة — مع قيد الإقفال (DB function)
-// ═══════════════════════════════════════════════════════════════
 async function closeFiscalYear(companyId, userId, fiscalYearId, retainedEarningsAccountId = null) {
   return runInTenantTx(companyId, userId, async (client) => {
     const lockFy = await client.query(
@@ -420,9 +365,7 @@ async function closeFiscalYear(companyId, userId, fiscalYearId, retainedEarnings
         FOR UPDATE`,
       [fiscalYearId, companyId]
     );
-    if (!lockFy.rowCount) {
-      throw new ApiError(404, 'السنة المالية غير موجودة');
-    }
+    if (!lockFy.rowCount) throw new ApiError(404, 'السنة المالية غير موجودة');
     if (lockFy.rows[0].status === 'closed') {
       throw new ApiError(400, 'السنة المالية مغلقة مسبقاً');
     }
@@ -443,7 +386,6 @@ async function closeFiscalYear(companyId, userId, fiscalYearId, retainedEarnings
       [fiscalYearId, retainedEarningsAccountId || null, userId]
     );
     const closingJournalEntryId = r.rows[0]?.closing_journal_entry_id || null;
-
     const updated = await FiscalYear.findYearById(companyId, fiscalYearId, client);
 
     return {
@@ -453,20 +395,14 @@ async function closeFiscalYear(companyId, userId, fiscalYearId, retainedEarnings
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// إغلاق سنة — بدون قيد (transitionStatus فقط) — للحالات الخاصة
-// ═══════════════════════════════════════════════════════════════
 async function closeYear(companyId, userId, id) {
   return runInTenantTx(companyId, userId, async (client) => {
     const year = await FiscalYear.lockById(companyId, id, client);
     if (!year) throw new ApiError(404, 'السنة المالية غير موجودة');
-    if (year.status === 'closed') {
-      throw new ApiError(400, 'السنة المالية مغلقة مسبقاً');
-    }
+    if (year.status === 'closed') throw new ApiError(400, 'السنة المالية مغلقة مسبقاً');
 
     const periods = await FiscalYear.listPeriods(companyId, id, client);
-    const hasOpenOrLocked = periods.some((p) => p.status !== 'closed');
-    if (hasOpenOrLocked) {
+    if (periods.some((p) => p.status !== 'closed')) {
       throw new ApiError(400, 'يجب إغلاق جميع الفترات المحاسبية التابعة للسنة المالية قبل إغلاق السنة');
     }
 
@@ -474,40 +410,35 @@ async function closeYear(companyId, userId, id) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// إعادة فتح سنة
-// ═══════════════════════════════════════════════════════════════
 async function reopenFiscalYear(companyId, userId, id) {
   return runInTenantTx(companyId, userId, async (client) => {
     const year = await FiscalYear.lockById(companyId, id, client);
     if (!year) throw new ApiError(404, 'السنة المالية غير موجودة');
-    if (year.status !== 'closed') {
-      throw new ApiError(400, 'السنة المالية مفتوحة بالفعل');
-    }
+    if (year.status !== 'closed') throw new ApiError(400, 'السنة المالية مفتوحة بالفعل');
 
-    return FiscalYear.transitionStatus(companyId, id, 'open', userId, client);
+    const updated = await FiscalYear.transitionStatus(companyId, id, 'open', userId, client);
+    const periods = await FiscalYear.listPeriods(companyId, id, client);
+    const closedPeriodsCount = periods.filter((p) => p.status === 'closed').length;
+
+    return {
+      fiscal_year: updated,
+      closed_periods_count: closedPeriodsCount,
+      periods_remain_closed: closedPeriodsCount > 0,
+    };
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// حذف سنة
-// ═══════════════════════════════════════════════════════════════
 async function removeFiscalYear(companyId, userId, id) {
   return runInTenantTx(companyId, userId, async (client) => {
     const year = await FiscalYear.lockById(companyId, id, client);
     if (!year) throw new ApiError(404, 'السنة المالية غير موجودة');
-    if (year.status === 'closed') {
-      throw new ApiError(400, 'لا يمكن حذف سنة مالية مغلقة');
-    }
+    if (year.status === 'closed') throw new ApiError(400, 'لا يمكن حذف سنة مالية مغلقة');
 
     const deleted = await FiscalYear.remove(companyId, id, client);
     return { deleted };
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// إنشاء ذكي
-// ═══════════════════════════════════════════════════════════════
 async function createYear(companyId, userId, payload = {}) {
   if (payload && payload.year !== undefined && !payload.code && !payload.start_date) {
     return createFiscalYear(companyId, userId, payload.year);
@@ -515,28 +446,20 @@ async function createYear(companyId, userId, payload = {}) {
   return createCustomFiscalYear(companyId, userId, payload);
 }
 
-// ═══════════════════════════════════════════════════════════════
-// التصدير
-// ═══════════════════════════════════════════════════════════════
 module.exports = {
-  // قراءة
   list,
   getById,
-  // إنشاء
   createFiscalYear,
   createCustomFiscalYear,
   createYear,
-  // تحديث
   updateFiscalYear,
-  // فترات
   addPeriods,
   generatePeriods,
-  setPeriodStatus,        // open/locked فقط
-  setPeriodLockState,     // alias
-  closePeriod,            // الإغلاق الحقيقي (fn_close_accounting_period)
-  // سنة
-  closeFiscalYear,        // مع قيد إقفال
-  closeYear,              // بدون قيد
+  setPeriodStatus,
+  setPeriodLockState,
+  closePeriod,
+  closeFiscalYear,
+  closeYear,
   reopenFiscalYear,
   removeFiscalYear,
 };

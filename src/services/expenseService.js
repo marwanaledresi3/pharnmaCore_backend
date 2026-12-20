@@ -8,17 +8,20 @@ const BankTransaction = require('../models/BankTransaction');
 const CashRegisterShift = require('../models/CashRegisterShift');
 const JournalEntry = require('../models/JournalEntry');
 const NumberingService = require('./numberingService');
-const settingsService = require('./settingsService');
 const approvalEngine = require('./approvals/approvalEngineService');
+const { resolveAccount } = require('./accountResolver');
 const {
   round2,
   assertBalanced,
-  requireActiveAccounts,
   verifyJournalEntry,
   buildExpenseLines,
   buildExpensePayLines,
 } = require('./journalHelper');
-const { setTenantContext, resolveOrEnsureAccount } = require('./treasury/treasuryHelper');
+const { setTenantContext, todayDb } = require('./treasury/treasuryHelper');
+
+// ═══════════════════════════════════════════════════════════════
+// Helpers
+// ═══════════════════════════════════════════════════════════════
 
 const addDays = (isoDate, days) => {
   const d = new Date(`${isoDate}T00:00:00Z`);
@@ -26,45 +29,67 @@ const addDays = (isoDate, days) => {
   return d.toISOString().slice(0, 10);
 };
 
-const todayDb = async (client) => {
-  const r = await client.query('SELECT CURRENT_DATE AS d');
-  return r.rows[0].d;
-};
+function paymentReferenceForExpense(expenseId) {
+  return `EXP-PAY:${expenseId}`;
+}
 
-const paymentReferenceForExpense = (expenseId) => `EXP:${expenseId}`;
+function extractAccountId(resolved) {
+  if (!resolved) return null;
+  return typeof resolved === 'string' ? resolved : resolved.id || null;
+}
+
+async function safeRollback(client, tag) {
+  try {
+    await client.query('ROLLBACK');
+  } catch (err) {
+    console.error(`[expenseService.${tag}] ROLLBACK failed:`, err.message);
+  }
+}
+
+async function assertPeriodOpen(client, companyId, entryDate) {
+  if (!entryDate) return;
+  const res = await client.query(
+    `SELECT name, status
+     FROM accounting_periods
+     WHERE company_id = $1
+       AND $2::date BETWEEN start_date AND end_date
+     LIMIT 1`,
+    [companyId, entryDate]
+  );
+  const period = res.rows[0];
+  if (period && ['locked', 'closed'].includes(period.status)) {
+    throw new ApiError(
+      400,
+      `الفترة المحاسبية "${period.name}" ${period.status === 'locked' ? 'مقفلة' : 'مغلقة'} — لا يمكن ترحيل قيود فيها`
+    );
+  }
+}
+
+function reverseJournalLines(lines, prefix = 'إلغاء') {
+  return (lines || []).map((l) => ({
+    account_id: l.account_id,
+    cost_center_id: l.cost_center_id || null,
+    debit: round2(Math.max(0, Number(l.credit) || 0)),
+    credit: round2(Math.max(0, Number(l.debit) || 0)),
+    description: `${prefix}: ${l.description || ''}`.trim(),
+  }));
+}
 
 async function resolveProjectContext(client, companyId, projectId) {
   if (!projectId) return null;
   const r = await client.query(
-    `SELECT id, project_number, name, cost_center_id, status
-     FROM projects
-     WHERE id = $1 AND company_id = $2
-     LIMIT 1`,
+    `SELECT id, name, cost_center_id FROM projects WHERE id = $1 AND company_id = $2`,
     [projectId, companyId]
   );
-  if (!r.rowCount) {
-    throw new ApiError(400, 'المشروع المحدد غير موجود ضمن المنشأة');
-  }
+  if (!r.rowCount) throw new ApiError(400, 'Project not found in this company');
   return r.rows[0];
 }
 
 async function resolvePayableAccount(client, companyId) {
-  for (const code of ['2110', '211']) {
-    const r = await client.query(
-      `SELECT id, is_active FROM chart_of_accounts WHERE company_id = $1 AND code = $2 LIMIT 1`,
-      [companyId, code]
-    );
-    if (r.rowCount) {
-      if (!r.rows[0].is_active) throw new ApiError(400, `الحساب المحاسبي ${code} غير نشط`);
-      return r.rows[0].id;
-    }
-  }
-  return resolveOrEnsureAccount(client, companyId, {
-    code: '2110',
-    name: 'الذمم الدائنة (الموردون)',
-    accountType: 'liability',
-    parentCode: '2100',
-  });
+  const resolved = await resolveAccount(client, companyId, 'ACCOUNTS_PAYABLE');
+  const id = extractAccountId(resolved);
+  if (!id) throw new ApiError(400, 'حساب الذمم الدائنة (ACCOUNTS_PAYABLE) غير مضبوط');
+  return id;
 }
 
 async function resolvePaymentSource(client, companyId, method, {
@@ -80,43 +105,55 @@ async function resolvePaymentSource(client, companyId, method, {
     let targetBankId = bankAccountId;
     if (!targetBankId) {
       const def = await client.query(
-        `SELECT id FROM bank_accounts WHERE company_id = $1 AND is_active = TRUE ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+        `SELECT id FROM bank_accounts
+         WHERE company_id = $1 AND is_active = TRUE
+         ORDER BY is_default DESC, created_at ASC LIMIT 1`,
         [companyId]
       );
       if (def.rowCount) targetBankId = def.rows[0].id;
     }
 
     if (targetBankId) {
-      const { account: bankAcc, currentBalance } = await BankAccount.lockAndGetBalance(client, companyId, targetBankId);
-      if (enforceBalance && paidAmount > 0 && currentBalance < paidAmount - 0.01) {
-        throw new ApiError(400, `الرصيد البنكي غير كافٍ في "${bankAcc.account_name}" (المتاح: ${currentBalance}, المطلوب: ${paidAmount})`);
+      const { account: bank } = await BankAccount.lockAndGetBalance(client, companyId, targetBankId);
+      if (enforceBalance && paidBase > 0) {
+        const currentBalance = await BankAccount.getBalance(client, companyId, targetBankId);
+        if (currentBalance < paidBase - 0.01) {
+          throw new ApiError(
+            400,
+            `رصيد البنك "${bank.name}" غير كافٍ (المتاح: ${currentBalance}, المطلوب: ${paidBase})`
+          );
+        }
       }
-      return { accountId: bankAcc.account_id, registerId: null, bankAccountId: bankAcc.id, shiftId: null };
+      return { accountId: bank.account_id, registerId: null, bankAccountId: targetBankId, shiftId: null };
     }
 
-    const settingsId = await settingsService.get(companyId, 'payment_bank_account_id', null, client);
-    if (settingsId) {
-      const chk = await client.query(
-        `SELECT id FROM chart_of_accounts WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
-        [settingsId, companyId]
-      );
-      if (chk.rowCount) return { accountId: settingsId, registerId: null, bankAccountId: null, shiftId: null };
+    const bankAccountIdResolved = extractAccountId(
+      await resolveAccount(client, companyId, 'BANK_DEFAULT')
+    );
+    if (!bankAccountIdResolved) {
+      throw new ApiError(400, 'حساب البنك الافتراضي (BANK_DEFAULT) غير مضبوط');
     }
-
-    const accounts = await requireActiveAccounts(client, companyId, ['1112'], 'في حساب البنك');
-    return { accountId: accounts['1112'], registerId: null, bankAccountId: null, shiftId: null };
+    return { accountId: bankAccountIdResolved, registerId: null, bankAccountId: null, shiftId: null };
   }
 
-  const hasReg = await client.query(
-    `SELECT 1 FROM cash_registers WHERE company_id = $1 AND is_active = TRUE LIMIT 1`,
-    [companyId]
-  );
+  const hasReg = cashRegisterId
+    ? await client.query(
+        `SELECT 1 FROM cash_registers WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
+        [cashRegisterId, companyId]
+      )
+    : await client.query(
+        `SELECT 1 FROM cash_registers WHERE company_id = $1 AND is_active = TRUE LIMIT 1`,
+        [companyId]
+      );
 
   if (hasReg.rowCount || cashRegisterId) {
     const resolved = await CashRegister.resolveAccount(client, companyId, { cash_register_id: cashRegisterId });
     const { register, currentBalance } = await CashRegister.lockAndGetBalance(client, companyId, resolved.id);
     if (enforceBalance && paidBase > 0 && currentBalance < paidBase - 0.01) {
-      throw new ApiError(400, `رصيد الصندوق "${register.name}" غير كافٍ (المتاح: ${currentBalance}, المطلوب: ${paidBase})`);
+      throw new ApiError(
+        400,
+        `رصيد الصندوق "${register.name}" غير كافٍ (المتاح: ${currentBalance}, المطلوب: ${paidBase})`
+      );
     }
     const openShift = await CashRegisterShift.findOpenByRegister(client, companyId, register.id);
     if (enforceBalance && register.require_shift && !openShift) {
@@ -125,29 +162,27 @@ async function resolvePaymentSource(client, companyId, method, {
     return { accountId: register.account_id, registerId: register.id, bankAccountId: null, shiftId: openShift?.id || null };
   }
 
-  const settingsId = await settingsService.get(companyId, 'payment_cash_account_id', null, client);
-  if (settingsId) {
-    const chk = await client.query(
-      `SELECT id FROM chart_of_accounts WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
-      [settingsId, companyId]
-    );
-    if (chk.rowCount) return { accountId: settingsId, registerId: null, bankAccountId: null, shiftId: null };
+  const cashAccountIdResolved = extractAccountId(
+    await resolveAccount(client, companyId, 'CASH_MAIN')
+  );
+  if (!cashAccountIdResolved) {
+    throw new ApiError(400, 'حساب الصندوق الرئيسي (CASH_MAIN) غير مضبوط');
   }
-
-  const accounts = await requireActiveAccounts(client, companyId, ['1111'], 'في حساب الصندوق');
-  return { accountId: accounts['1111'], registerId: null, bankAccountId: null, shiftId: null };
+  return { accountId: cashAccountIdResolved, registerId: null, bankAccountId: null, shiftId: null };
 }
 
-/**
- * ترحيل قيد المصروف والحركة البنكية وتحديث حالته النهائية
- */
+// ═══════════════════════════════════════════════════════════════
+// ترحيل المصروف داخلياً
+// ═══════════════════════════════════════════════════════════════
+
 async function _postExpense(client, companyId, userId, exp, { bankAccountId = null } = {}) {
+  await assertPeriodOpen(client, companyId, exp.expense_date);
+
   const rate = Number(exp.exchange_rate) || 1;
   const amt = round2(exp.amount);
   const paidAmount = round2(exp.paid_amount || 0);
   const amountBase = round2(amt * rate);
   const paidBase = round2(paidAmount * rate);
-  const creditBase = round2(amountBase - paidBase);
   const isCredit = exp.payment_type === 'credit' || exp.payment_type === 'partial';
 
   const projectCtx = exp.project_id ? await resolveProjectContext(client, companyId, exp.project_id) : null;
@@ -169,15 +204,19 @@ async function _postExpense(client, companyId, userId, exp, { bankAccountId = nu
 
   const lines = buildExpenseLines({
     accounts: {
-      expenseAccountId: exp.expense_account_id,
-      cashAccountId: paymentSource.accountId,
-      payableAccountId,
+      EXPENSE: exp.expense_account_id,
+      VAT_INPUT: null,
+      CASH_MAIN: paymentSource.accountId,
+      ACCOUNTS_PAYABLE: payableAccountId,
     },
-    amountBase,
-    paidBase,
-    creditBase,
-    description: projectCtx ? `${exp.description} (${projectCtx.project_number})` : exp.description,
-  }).map((l) => (costCenterId ? { ...l, cost_center_id: costCenterId } : l));
+    paymentType: exp.payment_type,
+    subtotal: amt,
+    taxTotal: 0,
+    total: amountBase,
+    description: exp.description,
+    costCenterId,
+  });
+
   assertBalanced(lines, 'في المصروف');
 
   const entry = await JournalEntry.create(client, companyId, {
@@ -190,6 +229,7 @@ async function _postExpense(client, companyId, userId, exp, { bankAccountId = nu
     created_by: userId,
     lines,
   });
+
   await verifyJournalEntry(client, entry.id, 'في المصروف');
   await JournalEntry.post(client, companyId, entry.id, userId);
 
@@ -198,10 +238,7 @@ async function _postExpense(client, companyId, userId, exp, { bankAccountId = nu
 
   await client.query(
     `UPDATE expenses
-     SET status = $1,
-         cash_register_id = COALESCE($2, cash_register_id),
-         journal_entry_id = $3,
-         updated_at = NOW()
+     SET status = $1, cash_register_id = COALESCE($2, cash_register_id), journal_entry_id = $3, updated_at = NOW()
      WHERE id = $4 AND company_id = $5`,
     [finalStatus, paymentSource.registerId, entry.id, exp.id, companyId]
   );
@@ -357,7 +394,7 @@ const create = async (companyId, userId, payload) => {
     await client.query('COMMIT');
     transactionStarted = false;
   } catch (err) {
-    if (transactionStarted) try { await client.query('ROLLBACK'); } catch (_) {}
+    if (transactionStarted) await safeRollback(client, 'create');
     throw err;
   } finally {
     client.release();
@@ -367,20 +404,26 @@ const create = async (companyId, userId, payload) => {
     await approvalEngine.dispatchPendingNotifications(companyId, approvalOutcome);
   }
 
-  return Expense.findById(companyId, createdExpense.id).then((row) => ({
-    ...row,
-    ...(postedInfo || {}),
-    pending_approval: Boolean(approvalOutcome && !approvalOutcome.auto_approved),
+  const expense = await Expense.findById(companyId, createdExpense.id);
+  return {
+    expense,
     approval_request: approvalOutcome?.request || null,
-  }));
+    posted_info: postedInfo,
+  };
 };
 
+// ═══════════════════════════════════════════════════════════════
 // إرسال مصروف مسودة/معاد للاعتماد
+// ═══════════════════════════════════════════════════════════════
+
 const submit = async (companyId, userId, expenseId, payload = {}) => {
   const client = await pool.connect();
+  let transactionStarted = false;
   let approvalOutcome = null;
+
   try {
     await client.query('BEGIN');
+    transactionStarted = true;
     await setTenantContext(client, companyId, userId);
 
     const r = await client.query(
@@ -423,8 +466,9 @@ const submit = async (companyId, userId, expenseId, payload = {}) => {
     }
 
     await client.query('COMMIT');
+    transactionStarted = false;
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (transactionStarted) await safeRollback(client, 'submit');
     throw err;
   } finally {
     client.release();
@@ -436,11 +480,16 @@ const submit = async (companyId, userId, expenseId, payload = {}) => {
   return Expense.findById(companyId, expenseId);
 };
 
+// ═══════════════════════════════════════════════════════════════
 // ترحيل مصروف معتمد من محرك الموافقات
+// ═══════════════════════════════════════════════════════════════
+
 const postApproved = async (companyId, userId, expenseId, payload = {}) => {
   const client = await pool.connect();
+  let transactionStarted = false;
   try {
     await client.query('BEGIN');
+    transactionStarted = true;
     await setTenantContext(client, companyId, userId);
 
     const r = await client.query(
@@ -453,7 +502,6 @@ const postApproved = async (companyId, userId, expenseId, payload = {}) => {
     );
     if (!r.rowCount) throw new ApiError(404, 'المصروف غير موجود');
     const exp = r.rows[0];
-
     if (exp.status !== 'approved') {
       throw new ApiError(400, `المصروف في حالة "${exp.status}" ويجب اعتماده أولاً`);
     }
@@ -465,9 +513,10 @@ const postApproved = async (companyId, userId, expenseId, payload = {}) => {
     await _postExpense(client, companyId, userId, exp, { bankAccountId });
 
     await client.query('COMMIT');
+    transactionStarted = false;
     return Expense.findById(companyId, expenseId);
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (transactionStarted) await safeRollback(client, 'postApproved');
     throw err;
   } finally {
     client.release();
@@ -481,6 +530,7 @@ const postApproved = async (companyId, userId, expenseId, payload = {}) => {
 const pay = async (companyId, userId, expenseId, payload) => {
   const client = await pool.connect();
   let transactionStarted = false;
+
   try {
     await client.query('BEGIN');
     transactionStarted = true;
@@ -504,6 +554,8 @@ const pay = async (companyId, userId, expenseId, payload) => {
     }
 
     const paymentDate = payload.payment_date || (await todayDb(client));
+    await assertPeriodOpen(client, companyId, paymentDate);
+
     const method = payload.method || exp.payment_method || 'bank';
     const rate = Number(exp.exchange_rate) || 1;
     const amountBase = round2(amt * rate);
@@ -517,12 +569,12 @@ const pay = async (companyId, userId, expenseId, payload) => {
     });
 
     const voucherNumber = await NumberingService.next(client, companyId, 'payment_voucher');
-
     const lines = buildExpensePayLines({
       accounts: { payableAccountId, cashAccountId: paymentSource.accountId },
       amountBase,
       reference: exp.expense_number,
     });
+
     assertBalanced(lines, 'في دفع المصروف');
 
     const entry = await JournalEntry.create(client, companyId, {
@@ -533,14 +585,15 @@ const pay = async (companyId, userId, expenseId, payload) => {
       created_by: userId,
       lines,
     });
+
     await verifyJournalEntry(client, entry.id, 'في دفع المصروف');
 
     const paymentInsert = await client.query(
       `INSERT INTO payments
-         (company_id, payment_type, amount, currency_id, exchange_rate, payment_date, method,
-          reference, created_by, voucher_number, supplier_id, description,
-          journal_entry_id, cash_register_id, bank_account_id, cash_register_shift_id,
-          counter_account_id, status, confirmed_by, confirmed_at)
+       (company_id, payment_type, amount, currency_id, exchange_rate, payment_date, method,
+        reference, created_by, voucher_number, supplier_id, description,
+        journal_entry_id, cash_register_id, bank_account_id, cash_register_shift_id,
+        counter_account_id, status, confirmed_by, confirmed_at)
        VALUES ($1,'pay',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'confirmed',$8,NOW())
        RETURNING id`,
       [
@@ -555,9 +608,12 @@ const pay = async (companyId, userId, expenseId, payload) => {
         payableAccountId,
       ]
     );
-    const paymentId = paymentInsert.rows[0].id;
 
-    await client.query(`UPDATE journal_entries SET source_id = $1 WHERE id = $2 AND company_id = $3`, [paymentId, entry.id, companyId]);
+    const paymentId = paymentInsert.rows[0].id;
+    await client.query(
+      `UPDATE journal_entries SET source_id = $1 WHERE id = $2 AND company_id = $3`,
+      [paymentId, entry.id, companyId]
+    );
     await JournalEntry.post(client, companyId, entry.id, userId);
 
     if (paymentSource.bankAccountId) {
@@ -587,7 +643,6 @@ const pay = async (companyId, userId, expenseId, payload) => {
 
     const newPaid = round2(Number(exp.paid_amount || 0) + amt);
     const newStatus = newPaid >= Number(exp.amount) - 0.01 ? 'paid' : 'partial';
-
     await client.query(
       `UPDATE expenses SET paid_amount = $1, status = $2, updated_at = NOW() WHERE id = $3 AND company_id = $4`,
       [newPaid, newStatus, expenseId, companyId]
@@ -606,7 +661,7 @@ const pay = async (companyId, userId, expenseId, payload) => {
       bank_account_id: paymentSource.bankAccountId,
     };
   } catch (err) {
-    if (transactionStarted) try { await client.query('ROLLBACK'); } catch (_) {}
+    if (transactionStarted) await safeRollback(client, 'pay');
     throw err;
   } finally {
     client.release();
@@ -617,9 +672,10 @@ const pay = async (companyId, userId, expenseId, payload) => {
 // 3) إلغاء وحذف مصروف
 // ═══════════════════════════════════════════════════════════════
 
-const cancel = async (companyId, userId, expenseId) => {
+const cancel = async (companyId, userId, expenseId, reason = null) => {
   const client = await pool.connect();
   let transactionStarted = false;
+
   try {
     await client.query('BEGIN');
     transactionStarted = true;
@@ -635,6 +691,8 @@ const cancel = async (companyId, userId, expenseId) => {
       throw new ApiError(400, 'لا يمكن إلغاء مصروف مدفوع بالكامل — استخدم الاسترداد');
     }
 
+    const cancelDate = await todayDb(client);
+
     if (exp.approval_request_id) {
       await client.query(
         `UPDATE approval_request_steps SET status = 'cancelled', is_active_step = FALSE
@@ -648,57 +706,51 @@ const cancel = async (companyId, userId, expenseId) => {
       );
     }
 
-    if (exp.journal_entry_id) {
-      const original = await JournalEntry.findById(companyId, exp.journal_entry_id, client);
-      if (!original?.lines?.length) throw new ApiError(409, 'Cannot cancel: original journal entry not found');
-
-      const reversedLines = original.lines.map((l) => ({
-        account_id: l.account_id,
-        cost_center_id: l.cost_center_id || null,
-        debit: Number(l.credit),
-        credit: Number(l.debit),
-        description: `إلغاء: ${l.description || ''}`,
-      }));
-      assertBalanced(reversedLines, 'في عكس قيد المصروف');
-
-      const reverse = await JournalEntry.create(client, companyId, {
-        entry_date: await todayDb(client),
-        description: `إلغاء مصروف ${exp.expense_number}`,
-        source_type: 'adjustment',
-        source_id: expenseId,
-        created_by: userId,
-        lines: reversedLines,
-      });
-      await verifyJournalEntry(client, reverse.id, 'في عكس قيد المصروف');
-      await JournalEntry.post(client, companyId, reverse.id, userId);
-    }
-
     const paymentsRes = await client.query(
       `SELECT id, journal_entry_id FROM payments
        WHERE company_id = $1 AND reference = $2 AND status = 'confirmed' AND journal_entry_id IS NOT NULL`,
       [companyId, paymentReferenceForExpense(expenseId)]
     );
 
+    if (exp.journal_entry_id || paymentsRes.rowCount > 0) {
+      await assertPeriodOpen(client, companyId, cancelDate);
+    }
+
+    if (exp.journal_entry_id) {
+      const original = await JournalEntry.findById(companyId, exp.journal_entry_id, client);
+      if (!original?.lines?.length) throw new ApiError(409, 'Cannot cancel: original journal entry not found');
+
+      const reversedLines = reverseJournalLines(original.lines, 'إلغاء');
+      assertBalanced(reversedLines, 'في عكس قيد المصروف');
+
+      const reverse = await JournalEntry.create(client, companyId, {
+        entry_date: cancelDate,
+        description: `إلغاء مصروف ${exp.expense_number}`,
+        source_type: 'adjustment',
+        source_id: expenseId,
+        created_by: userId,
+        lines: reversedLines,
+      });
+
+      await verifyJournalEntry(client, reverse.id, 'في عكس قيد المصروف');
+      await JournalEntry.post(client, companyId, reverse.id, userId);
+    }
+
     for (const p of paymentsRes.rows) {
       const original = await JournalEntry.findById(companyId, p.journal_entry_id, client);
       if (original?.lines?.length) {
-        const reversedLines = original.lines.map((l) => ({
-          account_id: l.account_id,
-          cost_center_id: l.cost_center_id || null,
-          debit: Number(l.credit),
-          credit: Number(l.debit),
-          description: `إلغاء دفعة: ${l.description || ''}`,
-        }));
+        const reversedLines = reverseJournalLines(original.lines, 'إلغاء دفعة');
         assertBalanced(reversedLines, 'في عكس دفعة المصروف');
 
         const reverse = await JournalEntry.create(client, companyId, {
-          entry_date: await todayDb(client),
+          entry_date: cancelDate,
           description: `إلغاء دفعة مصروف ${exp.expense_number}`,
           source_type: 'adjustment',
           source_id: expenseId,
           created_by: userId,
           lines: reversedLines,
         });
+
         await verifyJournalEntry(client, reverse.id, 'في عكس دفعة المصروف');
         await JournalEntry.post(client, companyId, reverse.id, userId);
       }
@@ -709,50 +761,56 @@ const cancel = async (companyId, userId, expenseId) => {
       );
     }
 
-    const btxs = await client.query(
-      `SELECT * FROM bank_account_transactions
-       WHERE company_id = $1 AND status = 'posted' AND movement_stage <> 'reversed'
-         AND ((source_type = 'expense' AND source_id = $2)
-           OR (source_type = 'payment' AND source_id = ANY($3::uuid[])))`,
-      [companyId, expenseId, paymentsRes.rows.map((p) => p.id)]
-    );
-    for (const btx of btxs.rows) {
-      const revNum = await NumberingService.next(client, companyId, 'bank_transaction', { prefix: 'BNK-', pad: 5 });
-      await BankTransaction.create(client, companyId, {
-        bank_account_id: btx.bank_account_id,
-        transaction_number: revNum,
-        transaction_date: await todayDb(client),
-        transaction_type: 'adjustment',
-        direction: btx.direction === 'in' ? 'out' : 'in',
-        amount: btx.amount,
-        currency_id: btx.currency_id,
-        exchange_rate: btx.exchange_rate,
-        counter_account_id: btx.counter_account_id,
-        source_type: 'expense',
-        source_id: expenseId,
-        movement_stage: 'reversed',
-        reversal_of_id: btx.id,
-        status: 'posted',
-        description: `عكس حركة مصروف ${exp.expense_number}`,
-        created_by: userId,
-        posted_by: userId,
-      });
-      await client.query(
-        `UPDATE bank_account_transactions SET movement_stage = 'reversed', cancelled_by = $1, cancelled_at = NOW() WHERE id = $2`,
-        [userId, btx.id]
+    const paymentIds = paymentsRes.rows.map((p) => p.id);
+    if (paymentIds.length > 0 || exp.journal_entry_id) {
+      const btxs = await client.query(
+        `SELECT * FROM bank_account_transactions
+         WHERE company_id = $1 AND status = 'posted' AND movement_stage <> 'reversed'
+           AND ((source_type = 'expense' AND source_id = $2)
+             OR (cardinality($3::uuid[]) > 0 AND source_type = 'payment' AND source_id = ANY($3::uuid[])))`,
+        [companyId, expenseId, paymentIds]
       );
+
+      for (const btx of btxs.rows) {
+        const revNum = await NumberingService.next(client, companyId, 'bank_transaction', { prefix: 'BNK-', pad: 5 });
+        await BankTransaction.create(client, companyId, {
+          bank_account_id: btx.bank_account_id,
+          transaction_number: revNum,
+          transaction_date: cancelDate,
+          transaction_type: 'adjustment',
+          direction: btx.direction === 'in' ? 'out' : 'in',
+          amount: btx.amount,
+          currency_id: btx.currency_id,
+          exchange_rate: btx.exchange_rate,
+          counter_account_id: btx.counter_account_id,
+          source_type: 'adjustment',
+          source_id: expenseId,
+          movement_stage: 'reversed',
+          reversal_of_id: btx.id,
+          status: 'posted',
+          description: `عكس حركة مصروف ${exp.expense_number}`,
+          created_by: userId,
+          posted_by: userId,
+        });
+
+        await client.query(
+          `UPDATE bank_account_transactions SET movement_stage = 'reversed', cancelled_by = $1, cancelled_at = NOW() WHERE id = $2`,
+          [userId, btx.id]
+        );
+      }
     }
 
     await client.query(
-      `UPDATE expenses SET status = 'cancelled', updated_at = NOW() WHERE id = $1 AND company_id = $2`,
-      [expenseId, companyId]
+      `UPDATE expenses SET status = 'cancelled', cancelled_by = $1, cancelled_at = NOW(), cancel_reason = $2
+       WHERE id = $3 AND company_id = $4`,
+      [userId, reason, expenseId, companyId]
     );
 
     await client.query('COMMIT');
     transactionStarted = false;
-    return { id: expenseId, status: 'cancelled' };
+    return Expense.findById(companyId, expenseId);
   } catch (err) {
-    if (transactionStarted) try { await client.query('ROLLBACK'); } catch (_) {}
+    if (transactionStarted) await safeRollback(client, 'cancel');
     throw err;
   } finally {
     client.release();
@@ -762,6 +820,7 @@ const cancel = async (companyId, userId, expenseId) => {
 const remove = async (companyId, userId, expenseId) => {
   const client = await pool.connect();
   let transactionStarted = false;
+
   try {
     await client.query('BEGIN');
     transactionStarted = true;
@@ -781,7 +840,7 @@ const remove = async (companyId, userId, expenseId) => {
     transactionStarted = false;
     return { id: expenseId, deleted: true };
   } catch (err) {
-    if (transactionStarted) try { await client.query('ROLLBACK'); } catch (_) {}
+    if (transactionStarted) await safeRollback(client, 'remove');
     throw err;
   } finally {
     client.release();

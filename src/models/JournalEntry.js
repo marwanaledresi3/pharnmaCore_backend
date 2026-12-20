@@ -309,7 +309,26 @@ class JournalEntry {
   // NEXT NUMBER
   // ═══════════════════════════════════════════════════════════════
   static async nextNumber(client, companyId) {
-    return NumberingService.next(client, companyId, 'journal_entry');
+    await this._syncNumberSequence(client, companyId);
+    return NumberingService.next(client, companyId, 'journal_entry', {
+      resetYearly: false,
+    });
+  }
+
+  static async _syncNumberSequence(client, companyId) {
+    // Older and SQL-generated entries may not have advanced company_sequences.
+    await client.query(
+      `INSERT INTO company_sequences (company_id, seq_name, next_value)
+       SELECT $1, 'journal_entry', COALESCE(MAX(entry_number), 0) + 1
+       FROM journal_entries
+       WHERE company_id = $1
+       ON CONFLICT (company_id, seq_name)
+       DO UPDATE SET next_value = GREATEST(
+         company_sequences.next_value,
+         EXCLUDED.next_value
+       )`,
+      [companyId]
+    );
   }
 
   // ═══════════════════════════════════════════════════════════════
@@ -404,11 +423,13 @@ class JournalEntry {
 
     await this._validateCostCenters(client, companyId, lines);
 
+    await this._syncNumberSequence(client, companyId);
+
     const { value: entryNumber } = await NumberingService.nextRaw(
       client,
       companyId,
       'journal_entry',
-      { prefix: 'JE-', pad: 5 }
+      { prefix: 'JE-', pad: 5, resetYearly: false }
     );
 
     const head = await client.query(

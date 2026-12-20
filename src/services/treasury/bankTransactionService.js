@@ -7,10 +7,11 @@ const NumberingService = require('../numberingService');
 const { assertBalanced, verifyJournalEntry } = require('../journalHelper');
 const {
   withTenantTx,
+  withTenantRead,
   round2,
-  resolveOrEnsureAccount,
   todayDb,
 } = require('./treasuryHelper');
+const { resolveAccount } = require('../accountResolver');
 
 const DIRECTION_BY_TYPE = {
   receipt: 'in',
@@ -25,13 +26,15 @@ const DIRECTION_BY_TYPE = {
   bank_fee: 'out',
 };
 
-const list = async (companyId, filters) => BankTransaction.list(companyId, filters);
+const list = async (companyId, filters) =>
+  withTenantRead(companyId, (client) => BankTransaction.list(companyId, filters, client));
 
-const getById = async (companyId, id) => {
-  const tx = await BankTransaction.findById(null, companyId, id);
-  if (!tx) throw new ApiError(404, 'الحركة البنكية غير موجودة');
-  return tx;
-};
+const getById = async (companyId, id) =>
+  withTenantRead(companyId, async (client) => {
+    const tx = await BankTransaction.findById(client, companyId, id);
+    if (!tx) throw new ApiError(404, 'الحركة البنكية غير موجودة');
+    return tx;
+  });
 
 async function _postTransaction(client, companyId, userId, txId) {
   const lockRes = await client.query(
@@ -44,7 +47,6 @@ async function _postTransaction(client, companyId, userId, txId) {
     throw new ApiError(400, `الحركة البنكية في حالة "${tx.status}" ولا يمكن ترحيلها`);
   }
 
-  // قفل الحساب البنكي والتحقق من الرصيد (منع الرصيد السالب)
   const { account: bankAcc, currentBalance } = await BankAccount.lockAndGetBalance(
     client,
     companyId,
@@ -70,7 +72,12 @@ async function _postTransaction(client, companyId, userId, txId) {
     throw new ApiError(400, 'الحساب المحاسبي المقابل غير موجود أو غير نشط');
   }
 
-  const baseAmt = round2(Number(tx.amount) * Number(tx.exchange_rate || 1));
+  const fxRate = Number(tx.exchange_rate ?? 1);
+  if (!Number.isFinite(fxRate) || fxRate <= 0) {
+    throw new ApiError(400, 'سعر الصرف (exchange_rate) غير صالح');
+  }
+
+  const baseAmt = round2(Number(tx.amount) * fxRate);
   const desc = tx.description || `حركة بنكية ${tx.transaction_number}`;
 
   const lines = tx.direction === 'in'
@@ -132,6 +139,11 @@ const create = async (companyId, userId, payload) => {
       throw new ApiError(400, 'المبلغ يجب أن يكون أكبر من صفر');
     }
 
+    const fxRate = Number(payload.exchange_rate ?? 1);
+    if (!Number.isFinite(fxRate) || fxRate <= 0) {
+      throw new ApiError(400, 'exchange_rate يجب أن يكون أكبر من صفر');
+    }
+
     const direction = payload.direction || DIRECTION_BY_TYPE[transaction_type];
     if (!['in', 'out'].includes(direction)) {
       throw new ApiError(400, 'direction يجب أن يكون in أو out');
@@ -147,19 +159,23 @@ const create = async (companyId, userId, payload) => {
     let counterAccountId = payload.counter_account_id || null;
     if (!counterAccountId) {
       if (transaction_type === 'bank_fee') {
-        counterAccountId = await resolveOrEnsureAccount(client, companyId, {
-          code: '5188',
-          name: 'رسوم وعمولات بنكية',
-          accountType: 'expense',
-          parentCode: '5000',
-        });
+        // counterAccountId = await resolveOrEnsureAccount(client, companyId, {
+        //   roleKey: 'bank_fees',
+        //   code: '5188',
+        //   name: 'رسوم وعمولات بنكية',
+        //   accountType: 'expense',
+        //   parentCode: '5000',
+        // });
+         counterAccountId = await resolveAccount(client, companyId, 'BANK_FEES_EXPENSE');
       } else if (transaction_type === 'bank_interest') {
-        counterAccountId = await resolveOrEnsureAccount(client, companyId, {
-          code: '4188',
-          name: 'عوائد وفوائد بنكية',
-          accountType: 'revenue',
-          parentCode: '4000',
-        });
+        // counterAccountId = await resolveOrEnsureAccount(client, companyId, {
+        //   roleKey: 'bank_interest',
+        //   code: '4188',
+        //   name: 'عوائد وفوائد بنكية',
+        //   accountType: 'revenue',
+        //   parentCode: '4000',
+        // });
+        counterAccountId = await resolveAccount(client, companyId, 'BANK_INTEREST_INCOME');
       } else {
         throw new ApiError(400, 'يجب تحديد الحساب المحاسبي المقابل (counter_account_id)');
       }
@@ -180,7 +196,7 @@ const create = async (companyId, userId, payload) => {
       direction,
       amount: amt,
       currency_id: baRes.rows[0].currency_id,
-      exchange_rate: payload.exchange_rate || 1,
+      exchange_rate: fxRate,
       counter_account_id: counterAccountId,
       source_type: payload.source_type || 'manual',
       source_id: payload.source_id || null,
@@ -223,14 +239,13 @@ const cancel = async (companyId, userId, id, reason = null) => {
       await client.query(
         `UPDATE bank_account_transactions
          SET status = 'cancelled', cancelled_by = $1, cancelled_at = NOW(), cancel_reason = $2
-         WHERE id = $3`,
-        [userId, reason, id]
+         WHERE id = $3 AND company_id = $4`,
+        [userId, reason, id, companyId]
       );
       return BankTransaction.findById(client, companyId, id);
     }
 
-    // حركة مرحّلة -> عكس القيد + حركة عكسية (مع التحقق من عدم انخفاض الرصيد عن 0)
-    const { account: bankAcc, currentBalance } = await BankAccount.lockAndGetBalance(
+    const { currentBalance } = await BankAccount.lockAndGetBalance(
       client,
       companyId,
       tx.bank_account_id
@@ -241,7 +256,11 @@ const cancel = async (companyId, userId, id, reason = null) => {
       throw new ApiError(400, `لا يمكن عكس الإيداع لأن الرصيد المتاح (${currentBalance}) سيصبح سالباً`);
     }
 
-    const origJe = await JournalEntry.findById(companyId, tx.journal_entry_id);
+    if (!tx.journal_entry_id) {
+      throw new ApiError(409, 'الحركة البنكية المرحّلة لا تملك قيداً محاسبياً مرتبطاً لعكسه');
+    }
+
+    const origJe = await JournalEntry.findById(companyId, tx.journal_entry_id, client);
     if (!origJe || !origJe.lines?.length) {
       throw new ApiError(409, 'تعذر العثور على القيد المحاسبي الأصلي للحركة لعكسه');
     }
@@ -298,8 +317,8 @@ const cancel = async (companyId, userId, id, reason = null) => {
            cancelled_by = $1,
            cancelled_at = NOW(),
            cancel_reason = $2
-       WHERE id = $3`,
-      [userId, reason, id]
+       WHERE id = $3 AND company_id = $4`,
+      [userId, reason, id, companyId]
     );
 
     return BankTransaction.findById(client, companyId, id);

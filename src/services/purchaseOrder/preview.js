@@ -11,20 +11,23 @@ async function previewByToken(token) {
 
     const orderRes = await client.query(
       `SELECT id, order_number, status, total, order_date,
-              company_id, supplier_company_id, due_date, payment_type,
-              payment_method
-       FROM purchase_orders WHERE id = $1`,
+               company_id, supplier_company_id, due_date, payment_type,
+               payment_method
+        FROM purchase_orders WHERE id = $1`,
       [payload.order_id]
     );
     if (!orderRes.rowCount) return null;
     const order = orderRes.rows[0];
 
     const items = await client.query(
-      `SELECT poi.id, poi.product_id, poi.quantity, poi.unit_price,
-              poi.line_total, p.name AS product_name, p.sku
-       FROM purchase_order_items poi
-       JOIN products p ON p.id = poi.product_id
-       WHERE poi.order_id = $1`,
+      `SELECT poi.id, poi.product_id, poi.quantity, poi.paid_quantity, poi.unit_price,
+               poi.conversion_factor, poi.unit_id, poi.line_total,
+               p.name AS product_name, p.sku,
+               u.name AS unit_name, u.code AS unit_code
+        FROM purchase_order_items poi
+        JOIN products p ON p.id = poi.product_id
+        LEFT JOIN units u ON u.id = poi.unit_id
+        WHERE poi.order_id = $1`,
       [order.id]
     );
 

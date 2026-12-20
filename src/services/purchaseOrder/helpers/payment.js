@@ -5,14 +5,14 @@ const BankTransaction = require('../../../models/BankTransaction');
 const NumberingService = require('../../numberingService');
 const { getBuyerAccounts, getSupplierAccounts, getCashAccount } = require('./accounts');
 const { ensureCustomer } = require('./customers');
-const { setTenantContext } = require('../../treasury/treasuryHelper');
+const { setTenantContext, todayDb } = require('../../treasury/treasuryHelper');
+const { assertBalanced } = require('./journal');
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 const PAYMENT_TYPES = ['cash', 'credit', 'partial'];
 const PAYMENT_METHODS = ['cash', 'bank', 'cheque', 'card', 'wallet', 'other'];
 
-// مواءمة طريقة الدفع مع قيد payments_method_check ('cash', 'bank', 'cheque')
 function normalizePaymentTableMethod(method) {
   const m = String(method || 'cash').toLowerCase();
   if (m === 'cheque') return 'cheque';
@@ -26,7 +26,8 @@ function validatePaymentType(payload) {
     throw new ApiError(400, `payment_type must be one of: ${PAYMENT_TYPES.join(', ')}`);
   }
 
-  const payment_terms_days = payload.payment_terms_days != null ? Math.max(0, Number(payload.payment_terms_days)) : 30;
+  const payment_terms_days =
+    payload.payment_terms_days != null ? Math.max(0, Number(payload.payment_terms_days)) : 30;
   if (!Number.isFinite(payment_terms_days)) throw new ApiError(400, 'payment_terms_days must be a number');
 
   const payment_method = payload.payment_method || null;
@@ -51,9 +52,11 @@ function validatePaymentType(payload) {
 
 function computePaymentAmounts(payment, total, orderDate) {
   const { payment_type, payment_method, payment_terms_days, paid_amount_input } = payment;
-  const base = new Date(orderDate);
-  const totalNum = round2(Number(total) || 0);
+  const isoBase = String(orderDate).slice(0, 10);
+  const base = new Date(`${isoBase}T00:00:00Z`);
+  if (Number.isNaN(base.getTime())) throw new ApiError(400, 'Invalid orderDate');
 
+  const totalNum = round2(Number(total) || 0);
   if (!Number.isFinite(totalNum) || totalNum < 0) throw new ApiError(400, 'Invalid total');
 
   let due_date = null;
@@ -61,20 +64,23 @@ function computePaymentAmounts(payment, total, orderDate) {
   let paid_at = null;
 
   if (payment_type === 'cash') {
-    due_date = orderDate;
+    due_date = isoBase;
     paid_amount = totalNum;
     paid_at = new Date().toISOString();
   } else if (payment_type === 'credit') {
     const d = new Date(base);
-    d.setDate(d.getDate() + payment_terms_days);
+    d.setUTCDate(d.getUTCDate() + payment_terms_days);
     due_date = d.toISOString().slice(0, 10);
     paid_amount = 0;
   } else if (payment_type === 'partial') {
     if (paid_amount_input >= totalNum) {
-      throw new ApiError(400, `paid_amount (${paid_amount_input}) must be less than total (${totalNum}) for partial payment. Use payment_type='cash' to pay the full amount.`);
+      throw new ApiError(
+        400,
+        `paid_amount (${paid_amount_input}) must be less than total (${totalNum}) for partial payment. Use payment_type='cash' to pay the full amount.`
+      );
     }
     const d = new Date(base);
-    d.setDate(d.getDate() + payment_terms_days);
+    d.setUTCDate(d.getUTCDate() + payment_terms_days);
     due_date = d.toISOString().slice(0, 10);
     paid_amount = round2(paid_amount_input);
     paid_at = new Date().toISOString();
@@ -119,12 +125,10 @@ async function handlePayment(client, {
     throw new ApiError(500, `paidAmountBase (${paidAmountBase}) exceeds totalBase (${totalBase})`);
   }
 
-  const paidAt = new Date().toISOString();
   const rawMethod = order.payment_method || 'cash';
   const tableMethod = normalizePaymentTableMethod(rawMethod);
-  const entryDate = new Date().toISOString().slice(0, 10);
+  const entryDate = await todayDb(client);
 
-  // ═══ 1) دفعة المشتري (سياق المشتري) ═══
   await setTenantContext(client, companyId, userId);
 
   const buyerCashInfo = await getCashAccount(
@@ -137,6 +141,7 @@ async function handlePayment(client, {
       direction: 'out',
       amount: paidAmountOriginal,
       amountBase: paidAmountBase,
+      requireBankAccount: true,
     }
   );
 
@@ -146,7 +151,7 @@ async function handlePayment(client, {
     userId,
     entryDate,
     amount: paidAmountBase,
-    partyAccountId: buyerAccounts.payable,
+    partyAccountId: buyerAccounts.ACCOUNTS_PAYABLE,
     cashAccountId: buyerCashInfo.accountId,
     cashLabel: buyerCashInfo.label,
     description: `دفعة أمر شراء ${order.order_number}`,
@@ -156,7 +161,8 @@ async function handlePayment(client, {
   });
 
   const buyerVoucher = await NumberingService.next(client, companyId, 'payment_voucher', {
-    prefix: 'PAY-', pad: 5,
+    prefix: 'PAY-',
+    pad: 5,
   });
 
   const buyerPayment = await client.query(
@@ -165,13 +171,14 @@ async function handlePayment(client, {
         reference, created_by, voucher_number, supplier_id, invoice_id,
         cash_register_id, bank_account_id, cash_register_shift_id, counter_account_id,
         journal_entry_id, status, confirmed_by, confirmed_at)
-     VALUES ($1,'pay',$2,$3,$4,CURRENT_DATE,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'confirmed',$7,NOW())
+     VALUES ($1,'pay',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'confirmed',$8,NOW())
      RETURNING id`,
     [
       companyId,
       paidAmountOriginal,
       order.currency_id,
       rate,
+      entryDate,
       tableMethod,
       order.order_number,
       userId,
@@ -181,14 +188,17 @@ async function handlePayment(client, {
       buyerCashInfo.cashRegisterId,
       buyerCashInfo.bankAccountId,
       buyerCashInfo.shiftId,
-      buyerAccounts.payable,
+      buyerAccounts.ACCOUNTS_PAYABLE,
       buyerEntryId,
     ]
   );
   const paymentId = buyerPayment.rows[0].id;
 
   if (buyerCashInfo.bankAccountId) {
-    const txNum = await NumberingService.next(client, companyId, 'bank_transaction', { prefix: 'BNK-', pad: 5 });
+    const txNum = await NumberingService.next(client, companyId, 'bank_transaction', {
+      prefix: 'BNK-',
+      pad: 5,
+    });
     const bat = await BankTransaction.create(client, companyId, {
       bank_account_id: buyerCashInfo.bankAccountId,
       transaction_number: txNum,
@@ -198,7 +208,7 @@ async function handlePayment(client, {
       amount: paidAmountOriginal,
       currency_id: order.currency_id,
       exchange_rate: rate,
-      counter_account_id: buyerAccounts.payable,
+      counter_account_id: buyerAccounts.ACCOUNTS_PAYABLE,
       source_type: 'payment',
       source_id: paymentId,
       movement_stage: 'cleared',
@@ -216,109 +226,122 @@ async function handlePayment(client, {
     await updateInvoicePaidAmount(client, { invoiceId: purchaseInvoiceId, paidAmountOriginal });
   }
 
-  // ═══ 2) دفعة المورد (سياق المورد للشبكة) ═══
   if (supplierCompanyId) {
-    await setTenantContext(client, supplierCompanyId, userId);
+    try {
+      await setTenantContext(client, supplierCompanyId, userId);
 
-    const supplierCashInfo = await getCashAccount(
-      client,
-      supplierCompanyId,
-      rawMethod,
-      null,
-      null,
-      { direction: 'in', amount: paidAmountOriginal, amountBase: paidAmountBase }
-    );
-
-    const customerId = await ensureCustomer(client, {
-      supplierCompanyId,
-      buyerCompanyId: order.company_id,
-    });
-
-    const supplierAccounts = await getSupplierAccounts(client, supplierCompanyId);
-    const supplierEntryId = await createCashPaymentJournal(client, {
-      companyId: supplierCompanyId,
-      userId,
-      entryDate,
-      amount: paidAmountBase,
-      partyAccountId: supplierAccounts.receivable,
-      cashAccountId: supplierCashInfo.accountId,
-      cashLabel: supplierCashInfo.label,
-      description: `دفعة واردة لأمر شراء ${order.order_number}`,
-      isOutgoing: false,
-      sourceType: 'sales_payment',
-      sourceId: order.id,
-    });
-
-    const supplierVoucher = await NumberingService.next(client, supplierCompanyId, 'payment_receipt', {
-      prefix: 'REC-', pad: 5,
-    });
-
-    const supplierPayment = await client.query(
-      `INSERT INTO payments
-         (company_id, payment_type, amount, currency_id, exchange_rate, payment_date, method,
-          reference, created_by, voucher_number, customer_id, invoice_id,
-          cash_register_id, bank_account_id, cash_register_shift_id, counter_account_id,
-          journal_entry_id, status, confirmed_by, confirmed_at)
-       VALUES ($1,'receive',$2,$3,$4,CURRENT_DATE,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'confirmed',$7,NOW())
-       RETURNING id`,
-      [
+      const supplierCashInfo = await getCashAccount(
+        client,
         supplierCompanyId,
-        paidAmountOriginal,
-        order.currency_id,
-        rate,
-        tableMethod,
-        order.order_number,
-        userId,
-        supplierVoucher,
-        customerId,
-        salesInvoiceId || null,
-        supplierCashInfo.cashRegisterId,
-        supplierCashInfo.bankAccountId,
-        supplierCashInfo.shiftId,
-        supplierAccounts.receivable,
-        supplierEntryId,
-      ]
-    );
-    const supplierPaymentId = supplierPayment.rows[0].id;
+        rawMethod,
+        null,
+        null,
+        {
+          direction: 'in',
+          amount: paidAmountOriginal,
+          amountBase: paidAmountBase,
+          requireBankAccount: true,
+        }
+      );
 
-    if (supplierCashInfo.bankAccountId) {
-      const txNum = await NumberingService.next(client, supplierCompanyId, 'bank_transaction', { prefix: 'BNK-', pad: 5 });
-      const bat = await BankTransaction.create(client, supplierCompanyId, {
-        bank_account_id: supplierCashInfo.bankAccountId,
-        transaction_number: txNum,
-        transaction_date: entryDate,
-        transaction_type: 'receipt',
-        direction: 'in',
-        amount: paidAmountOriginal,
-        currency_id: order.currency_id,
-        exchange_rate: rate,
-        counter_account_id: supplierAccounts.receivable,
-        source_type: 'payment',
-        source_id: supplierPaymentId,
-        movement_stage: 'cleared',
-        reference_number: order.order_number,
-        journal_entry_id: supplierEntryId,
-        status: 'posted',
-        description: `دفعة واردة لأمر شراء ${order.order_number}`,
-        created_by: userId,
-        posted_by: userId,
+      const customerId = await ensureCustomer(client, {
+        supplierCompanyId,
+        buyerCompanyId: order.company_id,
       });
-      await client.query(`UPDATE payments SET bank_transaction_id = $1 WHERE id = $2`, [bat.id, supplierPaymentId]);
-    }
 
-    if (salesInvoiceId) {
-      await updateInvoicePaidAmount(client, { invoiceId: salesInvoiceId, paidAmountOriginal });
-    }
+      const supplierAccounts = await getSupplierAccounts(client, supplierCompanyId);
+      const supplierEntryId = await createCashPaymentJournal(client, {
+        companyId: supplierCompanyId,
+        userId,
+        entryDate,
+        amount: paidAmountBase,
+        partyAccountId: supplierAccounts.ACCOUNTS_RECEIVABLE,
+        cashAccountId: supplierCashInfo.accountId,
+        cashLabel: supplierCashInfo.label,
+        description: `دفعة واردة لأمر شراء ${order.order_number}`,
+        isOutgoing: false,
+        sourceType: 'sales_payment',
+        sourceId: order.id,
+      });
 
-    // إعادة سياق الجلسة إلى المشتري
-    await setTenantContext(client, companyId, userId);
+      const supplierVoucher = await NumberingService.next(client, supplierCompanyId, 'payment_receipt', {
+        prefix: 'REC-',
+        pad: 5,
+      });
+
+      const supplierPayment = await client.query(
+        `INSERT INTO payments
+           (company_id, payment_type, amount, currency_id, exchange_rate, payment_date, method,
+            reference, created_by, voucher_number, customer_id, invoice_id,
+            cash_register_id, bank_account_id, cash_register_shift_id, counter_account_id,
+            journal_entry_id, status, confirmed_by, confirmed_at)
+         VALUES ($1,'receive',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'confirmed',$8,NOW())
+         RETURNING id`,
+        [
+          supplierCompanyId,
+          paidAmountOriginal,
+          order.currency_id,
+          rate,
+          entryDate,
+          tableMethod,
+          order.order_number,
+          userId,
+          supplierVoucher,
+          customerId,
+          salesInvoiceId || null,
+          supplierCashInfo.cashRegisterId,
+          supplierCashInfo.bankAccountId,
+          supplierCashInfo.shiftId,
+          supplierAccounts.ACCOUNTS_RECEIVABLE,
+          supplierEntryId,
+        ]
+      );
+      const supplierPaymentId = supplierPayment.rows[0].id;
+
+      if (supplierCashInfo.bankAccountId) {
+        const txNum = await NumberingService.next(client, supplierCompanyId, 'bank_transaction', {
+          prefix: 'BNK-',
+          pad: 5,
+        });
+        const bat = await BankTransaction.create(client, supplierCompanyId, {
+          bank_account_id: supplierCashInfo.bankAccountId,
+          transaction_number: txNum,
+          transaction_date: entryDate,
+          transaction_type: 'receipt',
+          direction: 'in',
+          amount: paidAmountOriginal,
+          currency_id: order.currency_id,
+          exchange_rate: rate,
+          counter_account_id: supplierAccounts.ACCOUNTS_RECEIVABLE,
+          source_type: 'payment',
+          source_id: supplierPaymentId,
+          movement_stage: 'cleared',
+          reference_number: order.order_number,
+          journal_entry_id: supplierEntryId,
+          status: 'posted',
+          description: `دفعة واردة لأمر شراء ${order.order_number}`,
+          created_by: userId,
+          posted_by: userId,
+        });
+        await client.query(`UPDATE payments SET bank_transaction_id = $1 WHERE id = $2`, [
+          bat.id,
+          supplierPaymentId,
+        ]);
+      }
+
+      if (salesInvoiceId) {
+        await updateInvoicePaidAmount(client, { invoiceId: salesInvoiceId, paidAmountOriginal });
+      }
+    } finally {
+      await setTenantContext(client, companyId, userId);
+    }
   }
 
   return {
     type,
     paid_amount: paidAmountBase,
     paid_amount_original: paidAmountOriginal,
-    paid_at: paidAt,
+    paid_at: new Date().toISOString(),
     payment_id: paymentId,
   };
 }
@@ -334,8 +357,8 @@ async function updateInvoicePaidAmount(client, { invoiceId, paidAmountOriginal }
 
   await client.query(
     `UPDATE invoices SET
-       paid_amount = LEAST(paid_amount + $1, total),
-       status = CASE WHEN paid_amount + $1 >= total - 0.01 THEN 'paid' ELSE 'partial' END
+       paid_amount = LEAST(COALESCE(paid_amount, 0) + $1, total),
+       status = CASE WHEN COALESCE(paid_amount, 0) + $1 >= total - 0.01 THEN 'paid' ELSE 'partial' END
      WHERE id = $2`,
     [amountNum, invoiceId]
   );
@@ -368,6 +391,8 @@ async function createCashPaymentJournal(client, {
         { account_id: cashAccountId, debit: amountNum, credit: 0, description: cashLabel },
         { account_id: partyAccountId, debit: 0, credit: amountNum, description },
       ];
+
+  assertBalanced(lines, `payment:${sourceType}:${sourceId}`);
 
   const entry = await JournalEntry.create(client, companyId, {
     entry_date: entryDate,

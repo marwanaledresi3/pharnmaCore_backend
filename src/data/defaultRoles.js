@@ -131,6 +131,12 @@ module.exports = [
       'bank_reconciliation.create', 'bank_reconciliation.confirm', 'bank_reconciliation.override',
       'financial_reports.view',
 
+      // في مصفوفة permissions الخاصة بـ Manager، أضف:
+      'account_mappings.view',
+      'account_mappings.manage',
+      'account_mappings.approve',
+      'account_mappings.disable',
+
       'approvals.view', 'approvals.request', 'approvals.decide', 'approvals.delegate', 'approvals.workflows_manage', 'approvals.reports_view',
     ],
   },
@@ -195,6 +201,9 @@ module.exports = [
       'financial_reports.view',
       'approvals.view', 'approvals.request', 'approvals.decide', 'approvals.delegate',
 
+      // في مصفوفة permissions الخاصة بـ Accountant، أضف:
+      'account_mappings.view',
+      
       // عرض فقط للتقارير
       'purchase_re quests.view', 'rfqs.view', 'sales_quotations.view', 
     ],

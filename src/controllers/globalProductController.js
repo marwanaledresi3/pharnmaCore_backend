@@ -85,6 +85,14 @@ const getByBarcode = asyncHandler(async (req, res) => {
 function isCatalogAdmin(user) {
   if (!user) return false;
   if (user.is_super_admin === true) return true;
+  if (Array.isArray(user.roles)) {
+    const isOwnerOrAdmin = user.roles.some((role) => {
+      const name = typeof role === 'string' ? role : role?.name;
+      return typeof name === 'string' &&
+        ['owner', 'admin'].includes(name.toLowerCase());
+    });
+    if (isOwnerOrAdmin) return true;
+  }
   if (typeof user.role === 'string' && ['admin', 'owner', 'manager'].includes(user.role.toLowerCase())) {
     return true;
   }

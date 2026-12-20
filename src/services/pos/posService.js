@@ -7,11 +7,20 @@ const NumberingService = require('../numberingService');
 const { setTenantContext, round2 } = require('../treasury/treasuryHelper');
 const P = require('./helpers/posting');
 const pharmaSafety = require('../pharma/pharmaSafetyService');
+const { resolveAccount } = require('../accountResolver');
 
 const SINGLE_METHODS = ['cash', 'card', 'wallet', 'credit'];
 
+function toFinite(value, fallback = 0) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new ApiError(400, 'قيمة رقمية غير صالحة');
+  return n;
+}
+
 async function runInTx(companyId, userId, exec) {
   const client = await pool.connect();
+  let destroyClient = false;
   try {
     await client.query('BEGIN');
     await setTenantContext(client, companyId, userId);
@@ -19,10 +28,15 @@ async function runInTx(companyId, userId, exec) {
     await client.query('COMMIT');
     return r;
   } catch (err) {
-    try { await client.query('ROLLBACK'); } catch (e) {}
+    try {
+      await client.query('ROLLBACK');
+    } catch (e) {
+      destroyClient = true;
+      console.error('[posService.runInTx] ROLLBACK failed:', e.message);
+    }
     throw mapErr(err);
   } finally {
-    client.release();
+    client.release(destroyClient);
   }
 }
 
@@ -37,7 +51,9 @@ function mapErr(err) {
 
 async function ensurePos(client, companyId) {
   const { rows } = await client.query(
-    `SELECT public.fn_is_module_enabled($1,'pos') AS ok`, [companyId]);
+    `SELECT public.fn_is_module_enabled($1,'pos') AS ok`,
+    [companyId]
+  );
   if (!rows[0]?.ok) throw new ApiError(403, 'وحدة نقاط البيع غير مفعلة لهذه الشركة');
 }
 
@@ -54,13 +70,25 @@ async function openSession(companyId, userId, payload) {
     if (!payload.cash_register_id) throw new ApiError(400, 'الصندوق (cash_register_id) مطلوب');
 
     const { rows: regRows } = await client.query(
-      `SELECT * FROM cash_registers WHERE id=$1 AND company_id=$2 AND is_active=true`,
+      `SELECT * FROM cash_registers
+        WHERE id = $1 AND company_id = $2 AND is_active = true
+        FOR UPDATE`,
       [payload.cash_register_id, companyId]
     );
     if (!regRows.length) throw new ApiError(400, 'الصندوق غير موجود أو غير مفعل');
     const register = regRows[0];
 
-    const opening = round2(Number(payload.opening_balance || 0));
+    const { rows: openSessions } = await client.query(
+      `SELECT id, session_number FROM pos_sessions
+        WHERE company_id = $1 AND cash_register_id = $2 AND status = 'open'
+        LIMIT 1`,
+      [companyId, register.id]
+    );
+    if (openSessions.length) {
+      throw new ApiError(409, `يوجد جلسة مفتوحة بالفعل على هذا الصندوق (${openSessions[0].session_number})`);
+    }
+
+    const opening = round2(toFinite(payload.opening_balance, 0));
     if (opening < 0) throw new ApiError(400, 'الرصيد الافتتاحي لا يمكن أن يكون سالباً');
 
     const shift = await P.resolveShift(client, companyId, register, userId, opening);
@@ -69,14 +97,15 @@ async function openSession(companyId, userId, payload) {
     if (!warehouseId) warehouseId = await P.getSetting(client, companyId, 'pos_default_warehouse_id', null);
     if (!warehouseId) {
       const { rows } = await client.query(
-        `SELECT id FROM warehouses WHERE company_id=$1 AND is_active=true
-          ORDER BY is_default DESC, created_at ASC LIMIT 1`, [companyId]);
+        `SELECT id FROM warehouses WHERE company_id = $1 AND is_active = true
+          ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+        [companyId]
+      );
       warehouseId = rows[0]?.id || null;
     }
     if (!warehouseId) throw new ApiError(400, 'لا يوجد مستودع — حدّد مستودع نقاط البيع');
 
     const num = await NumberingService.next(client, companyId, 'pos_session', { prefix: 'SES-', pad: 5 });
-
     const { rows } = await client.query(
       `INSERT INTO pos_sessions
          (company_id, cash_register_id, cash_register_shift_id, warehouse_id,
@@ -105,55 +134,61 @@ async function closeSession(companyId, userId, sessionId, payload) {
     if (!s) throw new ApiError(404, 'الجلسة غير موجودة');
     if (s.status !== 'open') throw new ApiError(400, `الجلسة ليست مفتوحة (${s.status})`);
 
-    const counted = round2(Number(payload.closing_balance || 0));
+    const counted = round2(toFinite(payload.closing_balance, 0));
     if (counted < 0) throw new ApiError(400, 'الرصيد المعدود لا يمكن أن يكون سالباً');
 
-    // المتوقع = افتتاحي + نقدي مقبوض + إيداعات − مسحوبات
     const expected = round2(
       Number(s.opening_balance) + Number(s.total_cash || 0)
       + Number(s.total_cash_in || 0) - Number(s.total_cash_out || 0)
     );
 
+    const extraNotes = payload.notes && String(payload.notes).trim() ? String(payload.notes).trim() : null;
+
     const { rows } = await client.query(
       `UPDATE pos_sessions
-          SET status='closed', closing_balance=$3, expected_balance=$4, actual_balance=$3,
-              closed_by=$5, closed_at=now(),
-              notes = COALESCE(notes || E'\n', '') || COALESCE($6,''),
-              updated_at=now()
-        WHERE id=$1 AND company_id=$2 RETURNING *`,
-      [sessionId, companyId, counted, expected, userId, payload.notes || null]
+          SET status = 'closed', closing_balance = $3, expected_balance = $4, actual_balance = $3,
+              closed_by = $5, closed_at = now(),
+              notes = CASE
+                WHEN $6 IS NULL THEN notes
+                WHEN notes IS NULL OR notes = '' THEN $6
+                ELSE notes || E'\n' || $6
+              END,
+              updated_at = now()
+        WHERE id = $1 AND company_id = $2 RETURNING *`,
+      [sessionId, companyId, counted, expected, userId, extraNotes]
     );
 
-    // ربط الوردية: pending_review إن كان الصندوق يشترط الاعتماد، وإلا closed
     if (s.cash_register_shift_id) {
       const { rows: sh } = await client.query(
-        `SELECT * FROM cash_register_shifts WHERE id=$1 AND company_id=$2 FOR UPDATE`,
+        `SELECT * FROM cash_register_shifts
+          WHERE id = $1 AND company_id = $2 FOR UPDATE`,
         [s.cash_register_shift_id, companyId]
       );
       const shift = sh[0];
       if (shift && shift.status === 'open') {
         const { rows: reg } = await client.query(
-          `SELECT require_shift_close_approval FROM cash_registers WHERE id=$1`, [s.cash_register_id]);
+          `SELECT require_shift_close_approval FROM cash_registers
+            WHERE id = $1 AND company_id = $2`,
+          [s.cash_register_id, companyId]
+        );
         const needApproval = reg[0]?.require_shift_close_approval !== false;
-
         const shiftExpected = round2(
           Number(shift.opening_balance) + Number(shift.total_receipts) - Number(shift.total_payments)
           + Number(shift.total_transfers_in) - Number(shift.total_transfers_out)
         );
-
         await client.query(
           `UPDATE cash_register_shifts
               SET status = $3,
                   expected_closing_balance = $4,
                   actual_closing_balance   = $5,
                   closed_by = $6, closed_at = now(),
-                  reviewed_by = CASE WHEN $3='closed' THEN $6 ELSE reviewed_by END,
-                  reviewed_at = CASE WHEN $3='closed' THEN now() ELSE reviewed_at END,
+                  reviewed_by = CASE WHEN $3 = 'closed' THEN $6 ELSE reviewed_by END,
+                  reviewed_at = CASE WHEN $3 = 'closed' THEN now() ELSE reviewed_at END,
                   review_notes = $7,
                   updated_at = now()
             WHERE id = $1 AND company_id = $2`,
           [shift.id, companyId, needApproval ? 'pending_review' : 'closed',
-           shiftExpected, counted, userId, payload.notes || null]
+           shiftExpected, counted, userId, extraNotes]
         );
       }
     }
@@ -164,7 +199,6 @@ async function closeSession(companyId, userId, sessionId, payload) {
        VALUES ($1,$2,'closing',$3,'جرد الإغلاق',$4)`,
       [companyId, sessionId, counted, userId]
     );
-
     return rows[0];
   });
 }
@@ -197,15 +231,17 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
     }
     if (!SINGLE_METHODS.includes(method)) throw new ApiError(400, `طريقة دفع غير صالحة: ${method}`);
 
-    const allowed = await P.getSetting(client, companyId, 'pos_allowed_payment_methods', ['cash','card','wallet']);
+    const allowed = await P.getSetting(client, companyId, 'pos_allowed_payment_methods', ['cash', 'card', 'wallet']);
     if (Array.isArray(allowed) && !allowed.includes(method) && method !== 'credit') {
       throw new ApiError(400, `طريقة الدفع (${method}) غير مسموحة في الإعدادات`);
     }
 
     const { rows: regRows } = await client.query(
-      `SELECT * FROM cash_registers WHERE id=$1 AND company_id=$2`,
-      [session.cash_register_id, companyId]);
+      `SELECT * FROM cash_registers WHERE id = $1 AND company_id = $2`,
+      [session.cash_register_id, companyId]
+    );
     const register = regRows[0];
+    if (!register) throw new ApiError(400, 'الصندوق المرتبط بالجلسة غير موجود');
 
     if (register.require_shift && !session.cash_register_shift_id) {
       throw new ApiError(400, 'الصندوق يشترط وردية مفتوحة — أعد فتح الجلسة');
@@ -219,33 +255,33 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
       throw new ApiError(400, 'البيع الآجل يتطلب اختيار العميل');
     }
 
-    // البنك مطلوب لغير النقدي/الآجل
     let bankAccountId = null;
+    let bankGlAccountId = null;
     if (method === 'card' || method === 'wallet') {
       bankAccountId = payload.bank_account_id || null;
       if (!bankAccountId) throw new ApiError(400, 'البطاقة/المحفظة تتطلب حساباً بنكياً (bank_account_id)');
       const { rows: ba } = await client.query(
-        `SELECT id FROM bank_accounts WHERE id=$1 AND company_id=$2 AND is_active=true`,
-        [bankAccountId, companyId]);
+        `SELECT id, account_id FROM bank_accounts
+          WHERE id = $1 AND company_id = $2 AND is_active = true`,
+        [bankAccountId, companyId]
+      );
       if (!ba.length) throw new ApiError(400, 'الحساب البنكي غير موجود أو غير مفعل');
+      bankGlAccountId = ba[0].account_id;
     }
 
     if (!Array.isArray(payload.items) || !payload.items.length) {
       throw new ApiError(400, 'يجب إضافة بند واحد على الأقل');
     }
 
-    const maxDisc = Number(await P.getSetting(client, companyId, 'pos_max_discount_rate', 100));
+    const maxDisc = toFinite(await P.getSetting(client, companyId, 'pos_max_discount_rate', 100), 100);
     const allowOverride = (await P.getSetting(client, companyId, 'pos_allow_price_override', false)) === true;
     const blockExpired = (await P.getSetting(client, companyId, 'pos_block_expired_sale', true)) !== false;
-
     const today = new Date().toISOString().slice(0, 10);
     const currencyId = register.currency_id;
     const exchangeRate = 1;
 
-    // ── بناء البنود ──
     const items = [];
     let subtotal = 0;
-
     for (let i = 0; i < payload.items.length; i++) {
       const raw = payload.items[i];
       if (!raw.product_id) throw new ApiError(400, `البند #${i + 1}: المنتج مطلوب`);
@@ -254,15 +290,15 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
         `SELECT p.*, t.rate AS tax_rate_val
            FROM products p
            LEFT JOIN tax_rates t ON t.id = p.tax_rate_id
-          WHERE p.id=$1 AND p.company_id=$2 AND p.is_active=true`,
-        [raw.product_id, companyId]);
+          WHERE p.id = $1 AND p.company_id = $2 AND p.is_active = true`,
+        [raw.product_id, companyId]
+      );
       if (!pr.length) throw new ApiError(400, `المنتج غير موجود أو غير مفعل: ${raw.product_id}`);
       const p = pr[0];
 
-      const qty = Number(raw.quantity);
-      if (!Number.isFinite(qty) || qty <= 0) throw new ApiError(400, `البند #${i + 1}: الكمية يجب > 0`);
+      const qty = toFinite(raw.quantity);
+      if (qty <= 0) throw new ApiError(400, `البند #${i + 1}: الكمية يجب > 0`);
 
-      // الوحدة ومعامل التحويل
       let unitId = raw.unit_id || p.base_unit_id || null;
       let conv = 1;
       let unitSalePrice = null;
@@ -270,8 +306,9 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
       if (unitId) {
         const { rows: pu } = await client.query(
           `SELECT conversion_factor, sale_price, min_selling_price
-             FROM product_units WHERE product_id=$1 AND unit_id=$2`,
-          [p.id, unitId]);
+             FROM product_units WHERE product_id = $1 AND unit_id = $2`,
+          [p.id, unitId]
+        );
         if (pu.length) {
           conv = Number(pu[0].conversion_factor || 1);
           unitSalePrice = pu[0].sale_price !== null ? Number(pu[0].sale_price) : null;
@@ -279,27 +316,24 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
         }
       }
 
-      let price = round2(
-        unitSalePrice ?? (Number(p.selling_price || 0) * conv)
-      );
+      let price = round2(unitSalePrice ?? (Number(p.selling_price || 0) * conv));
       if (raw.unit_price !== undefined && raw.unit_price !== null && raw.unit_price !== '') {
         if (!allowOverride) throw new ApiError(403, 'تعديل السعر غير مسموح — فعّل pos_allow_price_override');
-        price = round2(Number(raw.unit_price));
+        price = round2(toFinite(raw.unit_price));
       }
       if (price < 0) throw new ApiError(400, `البند #${i + 1}: السعر سالب`);
       if (minPrice !== null && price < minPrice) {
         throw new ApiError(400, `البند #${i + 1}: السعر أقل من الحد الأدنى (${minPrice})`);
       }
 
-      const discRate = Number(raw.discount_rate || 0);
+      const discRate = toFinite(raw.discount_rate, 0);
       if (discRate < 0 || discRate > 100) throw new ApiError(400, `البند #${i + 1}: نسبة خصم غير صالحة`);
       if (discRate > maxDisc) throw new ApiError(403, `الخصم يتجاوز الحد المسموح (${maxDisc}%)`);
 
       const gross = round2(qty * price);
       const lineDisc = round2((gross * discRate) / 100);
       const netBefore = round2(gross - lineDisc);
-      const taxRate = Number(raw.tax_rate ?? p.tax_rate_val ?? 0);
-
+      const taxRate = toFinite(raw.tax_rate ?? p.tax_rate_val, 0);
       subtotal = round2(subtotal + netBefore);
 
       items.push({
@@ -325,8 +359,7 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
       });
     }
 
-    // ── خصم الفاتورة + توزيعه على البنود ──
-    const invDiscRate = Number(payload.discount_rate || 0);
+    const invDiscRate = toFinite(payload.discount_rate, 0);
     if (invDiscRate < 0 || invDiscRate > 100) throw new ApiError(400, 'نسبة خصم الفاتورة غير صالحة');
     if (invDiscRate > maxDisc) throw new ApiError(403, `خصم الفاتورة يتجاوز الحد المسموح (${maxDisc}%)`);
 
@@ -352,8 +385,8 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
     if (total <= 0) throw new ApiError(400, 'إجمالي المعاملة يجب أن يكون أكبر من صفر');
 
     const pharma = await pharmaSafety.checkForTransaction(client, companyId, userId, {
-      productIds: items.map(i => i.product_id),
-      items: items.map(i => ({ product_id: i.product_id, quantity: i.base_quantity })),
+      productIds: items.map((i) => i.product_id),
+      items: items.map((i) => ({ product_id: i.product_id, quantity: i.base_quantity })),
       customerId,
       prescriptionId: payload.prescription_id || null,
       patient: payload.patient || {},
@@ -361,17 +394,16 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
       referenceId: null,
       override: payload.pharma_override || null,
       canOverride: canOverridePharma,
+      blockExpired,
     });
 
-    const paid = method === 'credit' ? 0 : round2(payload.paid_amount ?? total);
+    const paid = method === 'credit' ? 0 : round2(toFinite(payload.paid_amount, total));
     if (method !== 'credit' && paid + 0.005 < total) {
       throw new ApiError(400, 'المبلغ المدفوع أقل من الإجمالي — البيع الآجل استخدم payment_method=credit');
     }
     const change = round2(Math.max(0, paid - total));
 
-    // ── إنشاء المعاملة ──
     const txNumber = await NumberingService.next(client, companyId, 'pos_transaction', { prefix: 'POS-', pad: 6 });
-
     const { rows: txRows } = await client.query(
       `INSERT INTO pos_transactions
          (company_id, pos_session_id, transaction_number, transaction_type,
@@ -397,7 +429,6 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
     const tx = txRows[0];
     tx.created_at_date = today;
 
-    // ── البنود + المخزون + التكلفة ──
     let totalCost = 0;
     for (const it of items) {
       const { rows: ir } = await client.query(
@@ -422,30 +453,35 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
           baseQty: it.base_quantity, batchId: it.batch_id,
           txId: tx.id, userId, date: today, blockExpired,
         });
-        totalCost = round2(totalCost + res.totalCost);
+        const itemCost = round2(Number(res.totalCost || 0));
+        totalCost = round2(totalCost + itemCost);
+        it.total_cost = itemCost;
         it.batch_id = res.consumed[0]?.batch_id || null;
       }
     }
 
-    // ── الحسابات ──
-    const arAcc  = await P.resolveAccount(client, companyId, ['1121','112'], '1121', 'ذمم العملاء', 'asset', ['11']);
-    const vatAcc = await P.resolveAccount(client, companyId, ['2141','214'], '2141', 'ضريبة القيمة المضافة - مخرجات', 'liability', ['21']);
-    const defRev = await P.resolveAccount(client, companyId, ['411','41'], '411', 'إيرادات المبيعات', 'revenue', ['4']);
-    const defCogs = await P.resolveAccount(client, companyId, ['511','51'], '511', 'تكلفة البضاعة المباعة', 'expense', ['5']);
-    const defInv = await P.resolveAccount(client, companyId, ['113'], '113', 'المخزون', 'asset', ['11']);
+    const [arAcc, vatAcc, defRev, defCogs, defInv] = await Promise.all([
+      resolveAccount(client, companyId, 'ACCOUNTS_RECEIVABLE',
+        customerId ? { type: 'customer', id: customerId } : null),
+      resolveAccount(client, companyId, 'VAT_OUTPUT'),
+      resolveAccount(client, companyId, 'SALES_REVENUE'),
+      resolveAccount(client, companyId, 'COGS'),
+      resolveAccount(client, companyId, 'INVENTORY'),
+    ]);
 
     let receiveAcc = arAcc;
     if (method === 'cash') {
       receiveAcc = register.account_id;
     } else if (method === 'card' || method === 'wallet') {
-      const { rows } = await client.query(`SELECT account_id FROM bank_accounts WHERE id=$1`, [bankAccountId]);
-      receiveAcc = rows[0].account_id;
+      receiveAcc = bankGlAccountId;
     } else if (customerId) {
-      const { rows } = await client.query(`SELECT account_id FROM customers WHERE id=$1`, [customerId]);
+      const { rows } = await client.query(
+        `SELECT account_id FROM customers WHERE id = $1 AND company_id = $2`,
+        [customerId, companyId]
+      );
       receiveAcc = rows[0]?.account_id || arAcc;
     }
 
-    // تجميع الإيراد حسب الحساب
     const revMap = new Map();
     for (const it of items) {
       const acc = it.revenue_account_id || defRev;
@@ -473,37 +509,32 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
     if (!jeId) throw new ApiError(500, 'فشل إنشاء قيد الإيراد');
     tx.journal_entry_id = jeId;
 
-    // قيد التكلفة
     let cogsJeId = null;
     if (totalCost > 0) {
-      const cogsMap = new Map(), invMap = new Map();
+      const cogsMap = new Map();
+      const invMap = new Map();
       for (const it of items) {
-        if (!it.track_inventory) continue;
-        const { rows } = await client.query(
-          `SELECT total_cost FROM pos_transaction_items WHERE pos_transaction_id=$1 AND product_id=$2 AND sort_order=$3`,
-          [tx.id, it.product_id, it.sort_order]);
-        const c = Number(rows[0]?.total_cost || 0);
-        if (c <= 0) continue;
+        if (!it.track_inventory || !it.total_cost || it.total_cost <= 0) continue;
         const ca = it.cogs_account_id || defCogs;
         const ia = it.inventory_account_id || defInv;
-        cogsMap.set(ca, round2((cogsMap.get(ca) || 0) + c));
-        invMap.set(ia, round2((invMap.get(ia) || 0) + c));
+        cogsMap.set(ca, round2((cogsMap.get(ca) || 0) + it.total_cost));
+        invMap.set(ia, round2((invMap.get(ia) || 0) + it.total_cost));
       }
       const cogsLines = [];
       for (const [acc, amt] of cogsMap) cogsLines.push({ account_id: acc, debit: amt, credit: 0, description: 'تكلفة مبيعات POS ' + txNumber });
       for (const [acc, amt] of invMap)  cogsLines.push({ account_id: acc, debit: 0, credit: amt, description: 'تخفيض مخزون POS ' + txNumber });
-
       cogsJeId = await P.createJournal(client, companyId, {
-        date: today, description: 'تكلفة مبيعات نقطة بيع ' + txNumber,
-        sourceType: 'sale_cogs', sourceId: tx.id, userId,
+        date: today,
+        description: 'تكلفة مبيعات نقطة بيع ' + txNumber,
+        sourceType: 'sale_cogs',
+        sourceId: tx.id,
+        userId,
         lines: cogsLines.map((l) => ({ ...l, cost_center_id: tx.cost_center_id })),
       });
     }
 
-    // ── الفاتورة ──
     const invoiceId = await P.createInvoice(client, companyId, { tx, items, userId });
 
-    // ── السند + التوزيع ──
     let paymentId = null;
     if (method !== 'credit') {
       paymentId = await P.createPaymentAndAllocate(client, companyId, {
@@ -511,17 +542,15 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
       });
     }
 
-    // ── تحديث المعاملة والجلسة ──
     const cashAmount = method === 'cash' ? total : 0;
     await client.query(
       `UPDATE pos_transactions
-          SET status='completed', journal_entry_id=$3, cogs_journal_entry_id=$4,
-              invoice_id=$5, payment_id=$6, total_cost=$7, pharma_check_id=$8,
-              updated_at=now()
-        WHERE id=$1 AND company_id=$2`,
+          SET status = 'completed', journal_entry_id = $3, cogs_journal_entry_id = $4,
+              invoice_id = $5, payment_id = $6, total_cost = $7, pharma_check_id = $8,
+              updated_at = now()
+        WHERE id = $1 AND company_id = $2`,
       [tx.id, companyId, jeId, cogsJeId, invoiceId, paymentId, totalCost, pharma.check_id || null]
     );
-
     await client.query(
       `UPDATE pos_sessions
           SET total_sales = total_sales + $3,
@@ -529,7 +558,7 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
               total_discounts = total_discounts + $5,
               total_transactions = total_transactions + 1,
               updated_at = now()
-        WHERE id=$1 AND company_id=$2`,
+        WHERE id = $1 AND company_id = $2`,
       [session.id, companyId, total, cashAmount, invDisc]
     );
 
@@ -553,66 +582,81 @@ async function createTransaction(companyId, userId, payload, canOverridePharma =
 async function voidTransaction(companyId, userId, id, reason) {
   return runInTx(companyId, userId, async (client) => {
     await ensurePos(client, companyId);
-
     const { rows: txr } = await client.query(
-      `SELECT * FROM pos_transactions WHERE id=$1 AND company_id=$2 FOR UPDATE`,
-      [id, companyId]);
+      `SELECT * FROM pos_transactions WHERE id = $1 AND company_id = $2 FOR UPDATE`,
+      [id, companyId]
+    );
     if (!txr.length) throw new ApiError(404, 'المعاملة غير موجودة');
     const tx = txr[0];
     if (tx.status !== 'completed') throw new ApiError(400, `لا يمكن إلغاء معاملة في حالة (${tx.status})`);
 
     const today = new Date().toISOString().slice(0, 10);
 
-    // 1) إرجاع المخزون
     const { rows: items } = await client.query(
-      `SELECT * FROM pos_transaction_items WHERE pos_transaction_id=$1 AND company_id=$2`,
-      [id, companyId]);
+      `SELECT * FROM pos_transaction_items WHERE pos_transaction_id = $1 AND company_id = $2`,
+      [id, companyId]
+    );
     for (const it of items) {
       await P.restoreStock(client, companyId, { itemId: it.id, txId: id, userId, date: today });
     }
 
-    // 2) عكس التوزيعات + إلغاء السند
     if (tx.payment_id) {
       const { rows: allocs } = await client.query(
-        `SELECT id FROM payment_allocations WHERE payment_id=$1 AND status='active'`, [tx.payment_id]);
+        `SELECT id FROM payment_allocations
+          WHERE payment_id = $1 AND company_id = $2 AND status = 'active'`,
+        [tx.payment_id, companyId]
+      );
       for (const a of allocs) {
-        await client.query(`SELECT public.fn_reverse_payment_allocation($1,$2,$3)`,
-          [a.id, userId, 'إلغاء معاملة POS ' + tx.transaction_number]);
+        await client.query(
+          `SELECT public.fn_reverse_payment_allocation($1,$2,$3)`,
+          [a.id, userId, 'إلغاء معاملة POS ' + tx.transaction_number]
+        );
       }
-      const { rows: pay } = await client.query(`SELECT cash_register_shift_id, method, amount FROM payments WHERE id=$1`, [tx.payment_id]);
+      const { rows: pay } = await client.query(
+        `SELECT cash_register_shift_id, method, amount FROM payments
+          WHERE id = $1 AND company_id = $2`,
+        [tx.payment_id, companyId]
+      );
       if (pay[0]?.method === 'cash' && pay[0].cash_register_shift_id) {
         await P.bumpShiftReceipts(client, pay[0].cash_register_shift_id, -Number(pay[0].amount));
       }
       await client.query(
-        `UPDATE payments SET status='cancelled', cancelled_by=$2, cancelled_at=now(),
-                cancel_reason=$3, updated_at=now() WHERE id=$1`,
-        [tx.payment_id, userId, reason || 'إلغاء معاملة POS']);
+        `UPDATE payments SET status = 'cancelled', cancelled_by = $3, cancelled_at = now(),
+                cancel_reason = $4, updated_at = now()
+          WHERE id = $1 AND company_id = $2`,
+        [tx.payment_id, companyId, userId, reason || 'إلغاء معاملة POS']
+      );
     }
 
-    // 3) عكس القيود
     const revJe = await P.reverseJournal(client, companyId, {
-      origJeId: tx.journal_entry_id, date: today,
+      origJeId: tx.journal_entry_id,
+      date: today,
       description: 'إلغاء مبيعات POS ' + tx.transaction_number,
-      sourceType: 'sales_invoice', sourceId: tx.id, userId,
+      sourceType: 'sales_invoice',
+      sourceId: tx.id,
+      userId,
     });
     await P.reverseJournal(client, companyId, {
-      origJeId: tx.cogs_journal_entry_id, date: today,
+      origJeId: tx.cogs_journal_entry_id,
+      date: today,
       description: 'إلغاء تكلفة POS ' + tx.transaction_number,
-      sourceType: 'sale_cogs', sourceId: tx.id, userId,
+      sourceType: 'sale_cogs',
+      sourceId: tx.id,
+      userId,
     });
 
-    // 4) إلغاء الفاتورة
     if (tx.invoice_id) {
-      await client.query(`UPDATE invoices SET status='cancelled' WHERE id=$1 AND company_id=$2`,
-        [tx.invoice_id, companyId]);
+      await client.query(
+        `UPDATE invoices SET status = 'cancelled' WHERE id = $1 AND company_id = $2`,
+        [tx.invoice_id, companyId]
+      );
     }
 
-    // 5) المعاملة + الجلسة
     await client.query(
       `UPDATE pos_transactions
-          SET status='voided', voided_by=$3, voided_at=now(), void_reason=$4,
-              reversal_journal_entry_id=$5, updated_at=now()
-        WHERE id=$1 AND company_id=$2`,
+          SET status = 'voided', voided_by = $3, voided_at = now(), void_reason = $4,
+              reversal_journal_entry_id = $5, updated_at = now()
+        WHERE id = $1 AND company_id = $2`,
       [id, companyId, userId, reason || null, revJe]
     );
 
@@ -623,7 +667,7 @@ async function voidTransaction(companyId, userId, id, reason) {
               total_cash  = GREATEST(0, total_cash  - $4),
               total_transactions = GREATEST(0, total_transactions - 1),
               updated_at = now()
-        WHERE id=$1 AND company_id=$2`,
+        WHERE id = $1 AND company_id = $2`,
       [tx.pos_session_id, companyId, tx.total, cashBack]
     );
 

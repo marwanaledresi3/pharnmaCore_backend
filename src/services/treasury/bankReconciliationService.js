@@ -3,7 +3,16 @@ const ApiError = require('../../errors/ApiError');
 const BankAccount = require('../../models/BankAccount');
 const BankReconciliation = require('../../models/BankReconciliation');
 const NumberingService = require('../numberingService');
-const { withTenantTx, round2 } = require('./treasuryHelper');
+const { withTenantTx, withTenantRead, round2 } = require('./treasuryHelper');
+
+function parseUtcDayMs(dateVal) {
+  if (dateVal instanceof Date) {
+    return Date.UTC(dateVal.getUTCFullYear(), dateVal.getUTCMonth(), dateVal.getUTCDate());
+  }
+  const s = String(dateVal).slice(0, 10);
+  const [y, m, d] = s.split('-').map(Number);
+  return Date.UTC(y, (m || 1) - 1, d || 1);
+}
 
 async function recomputeStatementLineStatus(client, companyId, statementLineId) {
   const lineRes = await client.query(
@@ -23,6 +32,7 @@ async function recomputeStatementLineStatus(client, companyId, statementLineId) 
      JOIN bank_reconciliations br ON br.id = bri.reconciliation_id
      WHERE bri.statement_line_id = $1
        AND bri.company_id = $2
+       AND br.company_id = $2
        AND bri.match_status = 'matched'
        AND br.status <> 'cancelled'`,
     [statementLineId, companyId]
@@ -40,8 +50,8 @@ async function recomputeStatementLineStatus(client, companyId, statementLineId) 
   await client.query(
     `UPDATE bank_statement_lines
      SET matched_amount = $1, match_status = $2
-     WHERE id = $3`,
-    [matched, newStatus, statementLineId]
+     WHERE id = $3 AND company_id = $4`,
+    [matched, newStatus, statementLineId, companyId]
   );
 }
 
@@ -80,7 +90,10 @@ async function recomputeUnreconciledDifference(client, companyId, reconciliation
        SELECT bri.bank_transaction_id, SUM(bri.matched_amount) AS matched
        FROM bank_reconciliation_items bri
        JOIN bank_reconciliations br ON br.id = bri.reconciliation_id
-       WHERE bri.company_id = $1 AND bri.match_status = 'matched' AND br.status <> 'cancelled'
+       WHERE bri.company_id = $1
+         AND br.company_id = $1
+         AND bri.match_status = 'matched'
+         AND br.status <> 'cancelled'
        GROUP BY bri.bank_transaction_id
      ) m ON m.bank_transaction_id = t.id
      WHERE t.company_id = $1
@@ -93,30 +106,41 @@ async function recomputeUnreconciledDifference(client, companyId, reconciliation
   const stmtUnmatched = Number(unmatchedStmtRes.rows[0].net_unmatched_stmt);
   const bookUnmatched = Number(unmatchedBookRes.rows[0].net_unmatched_book);
 
-  // الفرق غير المفسر بين رصيد الكشف والدفتر بعد استبعاد البنود المعلّقة المحددة
   const rawGap = round2(Number(rec.statement_closing_balance) - Number(rec.book_closing_balance));
   const unreconciled = round2(rawGap - (stmtUnmatched - bookUnmatched));
 
   await client.query(
-    `UPDATE bank_reconciliations SET unreconciled_difference = $1 WHERE id = $2`,
-    [unreconciled, reconciliationId]
+    `UPDATE bank_reconciliations
+     SET unreconciled_difference = $1
+     WHERE id = $2 AND company_id = $3`,
+    [unreconciled, reconciliationId, companyId]
   );
   return unreconciled;
 }
 
-const list = async (companyId, filters) => BankReconciliation.list(companyId, filters);
+const list = async (companyId, filters) =>
+  withTenantRead(companyId, (client) => BankReconciliation.list(companyId, filters, client));
 
-const getById = async (companyId, id) => {
-  const rec = await BankReconciliation.findById(null, companyId, id);
-  if (!rec) throw new ApiError(404, 'جلسة التسوية البنكية غير موجودة');
-  return rec;
-};
+const getById = async (companyId, id) =>
+  withTenantRead(companyId, async (client) => {
+    const rec = await BankReconciliation.findById(client, companyId, id);
+    if (!rec) throw new ApiError(404, 'جلسة التسوية البنكية غير موجودة');
+    return rec;
+  });
 
 const create = async (companyId, userId, payload) => {
   return withTenantTx(companyId, userId, async (client) => {
     const { bank_account_id, period_from, period_to, statement_closing_balance } = payload;
     if (!bank_account_id || !period_from || !period_to || statement_closing_balance === undefined) {
       throw new ApiError(400, 'bank_account_id و period_from و period_to و statement_closing_balance مطلوبة');
+    }
+    if (parseUtcDayMs(period_from) > parseUtcDayMs(period_to)) {
+      throw new ApiError(400, 'period_from يجب أن يكون قبل أو مساوياً لـ period_to');
+    }
+
+    const closingNum = Number(statement_closing_balance);
+    if (!Number.isFinite(closingNum)) {
+      throw new ApiError(400, 'statement_closing_balance غير صالح');
     }
 
     const ba = await BankAccount.findById(client, companyId, bank_account_id);
@@ -157,6 +181,10 @@ const create = async (companyId, userId, payload) => {
 };
 
 const matchItems = async (companyId, userId, reconciliationId, items) => {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new ApiError(400, 'يجب إرسال بند مطابقة واحد على الأقل');
+  }
+
   return withTenantTx(companyId, userId, async (client) => {
     const lock = await client.query(
       `SELECT * FROM bank_reconciliations WHERE id = $1 AND company_id = $2 FOR UPDATE`,
@@ -169,6 +197,10 @@ const matchItems = async (companyId, userId, reconciliationId, items) => {
     }
 
     for (const item of items) {
+      if (!item.statement_line_id && !item.bank_transaction_id) {
+        throw new ApiError(400, 'يجب تحديد statement_line_id أو bank_transaction_id');
+      }
+
       const amt = round2(item.matched_amount);
       if (!Number.isFinite(amt) || amt <= 0) {
         throw new ApiError(400, 'matched_amount يجب أن يكون أكبر من صفر');
@@ -195,13 +227,19 @@ const matchItems = async (companyId, userId, reconciliationId, items) => {
           `SELECT COALESCE(SUM(bri.matched_amount), 0)::numeric AS used
            FROM bank_reconciliation_items bri
            JOIN bank_reconciliations br ON br.id = bri.reconciliation_id
-           WHERE bri.bank_transaction_id = $1 AND bri.company_id = $2
-             AND bri.match_status = 'matched' AND br.status <> 'cancelled'`,
+           WHERE bri.bank_transaction_id = $1
+             AND bri.company_id = $2
+             AND br.company_id = $2
+             AND bri.match_status = 'matched'
+             AND br.status <> 'cancelled'`,
           [item.bank_transaction_id, companyId]
         );
         const alreadyUsed = round2(matchedTxRes.rows[0].used);
         if (alreadyUsed + amt > Number(tx.amount) + 0.01) {
-          throw new ApiError(400, `مبلغ المطابقة يتجاوز المتبقي من الحركة البنكية (${round2(tx.amount - alreadyUsed)})`);
+          throw new ApiError(
+            400,
+            `مبلغ المطابقة يتجاوز المتبقي من الحركة البنكية (${round2(tx.amount - alreadyUsed)})`
+          );
         }
       }
 
@@ -223,8 +261,10 @@ const matchItems = async (companyId, userId, reconciliationId, items) => {
     }
 
     await client.query(
-      `UPDATE bank_reconciliations SET status = 'in_progress' WHERE id = $1 AND status = 'draft'`,
-      [reconciliationId]
+      `UPDATE bank_reconciliations
+       SET status = 'in_progress'
+       WHERE id = $1 AND company_id = $2 AND status = 'draft'`,
+      [reconciliationId, companyId]
     );
     await recomputeUnreconciledDifference(client, companyId, reconciliationId);
 
@@ -249,7 +289,8 @@ const autoMatch = async (companyId, userId, reconciliationId) => {
        WHERE company_id = $1 AND bank_account_id = $2
          AND transaction_date BETWEEN $3::date AND $4::date
          AND match_status = 'unmatched'
-       ORDER BY transaction_date ASC, line_number ASC`,
+       ORDER BY transaction_date ASC, line_number ASC
+       FOR UPDATE`,
       [companyId, rec.bank_account_id, rec.period_from, rec.period_to]
     );
 
@@ -261,9 +302,13 @@ const autoMatch = async (companyId, userId, reconciliationId) => {
          AND NOT EXISTS (
            SELECT 1 FROM bank_reconciliation_items bri
            JOIN bank_reconciliations br ON br.id = bri.reconciliation_id
-           WHERE bri.bank_transaction_id = t.id AND br.status <> 'cancelled'
+           WHERE bri.bank_transaction_id = t.id
+             AND bri.company_id = $1
+             AND br.company_id = $1
+             AND br.status <> 'cancelled'
          )
-       ORDER BY t.transaction_date ASC`,
+       ORDER BY t.transaction_date ASC
+       FOR UPDATE OF t`,
       [companyId, rec.bank_account_id, rec.period_from, rec.period_to]
     );
 
@@ -271,16 +316,15 @@ const autoMatch = async (companyId, userId, reconciliationId) => {
     let matchedCount = 0;
 
     for (const line of linesRes.rows) {
-      // في كشف البنك: الدائن = إيداع (in في النظام)، المدين = سحب (out في النظام)
       const expectedDir = Number(line.credit_amount) > 0 ? 'in' : 'out';
       const lineAmt = round2(Math.max(Number(line.debit_amount), Number(line.credit_amount)));
-      const lineDateMs = new Date(line.transaction_date).getTime();
+      const lineDateMs = parseUtcDayMs(line.transaction_date);
 
       const candidate = txRes.rows.find((tx) => {
         if (usedTxIds.has(tx.id)) return false;
         if (tx.direction !== expectedDir) return false;
         if (Math.abs(round2(tx.amount) - lineAmt) > 0.01) return false;
-        const diffDays = Math.abs(new Date(tx.transaction_date).getTime() - lineDateMs) / 86400000;
+        const diffDays = Math.abs(parseUtcDayMs(tx.transaction_date) - lineDateMs) / 86400000;
         return diffDays <= 3;
       });
 
@@ -302,8 +346,10 @@ const autoMatch = async (companyId, userId, reconciliationId) => {
 
     if (matchedCount > 0) {
       await client.query(
-        `UPDATE bank_reconciliations SET status = 'in_progress' WHERE id = $1 AND status = 'draft'`,
-        [reconciliationId]
+        `UPDATE bank_reconciliations
+         SET status = 'in_progress'
+         WHERE id = $1 AND company_id = $2 AND status = 'draft'`,
+        [reconciliationId, companyId]
       );
     }
     await recomputeUnreconciledDifference(client, companyId, reconciliationId);
@@ -371,12 +417,13 @@ const approve = async (companyId, userId, reconciliationId, payload = {}, canOve
            exception_approved_by = $2,
            approved_by = $3,
            approved_at = NOW()
-       WHERE id = $4`,
+       WHERE id = $4 AND company_id = $5`,
       [
         hasDiff ? String(payload.exception_reason).trim() : null,
         hasDiff ? userId : null,
         userId,
         reconciliationId,
+        companyId,
       ]
     );
 

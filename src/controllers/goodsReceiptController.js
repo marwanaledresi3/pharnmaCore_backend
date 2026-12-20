@@ -1,57 +1,55 @@
 const asyncHandler = require('../utils/asyncHandler');
-const ApiError = require('../errors/ApiError');
-const service = require('../services/goodsReceiptService');
-const { pool } = require('../config/pool');
+const goodsReceiptService = require('../services/goodsReceiptService');
 
-/**
- * GET /goods-receipts
- */
 const list = asyncHandler(async (req, res) => {
-  const data = await service.list(req.user.company_id, req.query);
+  const data = await goodsReceiptService.listReceipts(
+    req.user.company_id,
+    req.query
+  );
   res.json({ success: true, data });
 });
 
-/**
- * GET /goods-receipts/:id
- */
-const getOne = asyncHandler(async (req, res) => {
-  const client = await pool.connect();
-  try {
-    const gr = await service.getById(client, req.user.company_id, req.params.id);
-    if (!gr) throw new ApiError(404, 'Goods receipt not found');
-    res.json({ success: true, data: gr });
-  } finally {
-    client.release();
-  }
+const getById = asyncHandler(async (req, res) => {
+  const data = await goodsReceiptService.getReceiptById(
+    req.user.company_id,
+    req.params.id
+  );
+  res.json({ success: true, data });
 });
 
-/**
- * POST /goods-receipts
- */
 const create = asyncHandler(async (req, res) => {
-  const gr = await service.create(req.user.company_id, req.user.id, req.body);
-  res.status(201).json({ success: true, data: gr });
+  const data = await goodsReceiptService.createReceipt(
+    req.user.company_id,
+    req.user.id,
+    req.body
+  );
+  res.status(201).json({ success: true, data });
 });
 
-/**
- * POST /goods-receipts/:id/confirm
- */
 const confirm = asyncHandler(async (req, res) => {
-  const gr = await service.confirm(req.user.company_id, req.user.id, req.params.id);
-  res.json({ success: true, data: gr });
+  const data = await goodsReceiptService.confirmReceipt(
+    req.user.company_id,
+    req.user.id,
+    req.params.id
+  );
+  res.json({ success: true, data });
 });
 
-/**
- * POST /goods-receipts/:id/cancel
- */
 const cancel = asyncHandler(async (req, res) => {
-  const result = await service.cancel(
+  const data = await goodsReceiptService.cancelReceipt(
     req.user.company_id,
     req.user.id,
     req.params.id,
-    req.body.reason
+    req.body.reason || null
   );
-  res.json({ success: true, data: result });
+  res.json({ success: true, data });
 });
 
-module.exports = { list, getOne, create, confirm, cancel };
+module.exports = {
+  list,
+  getById,
+  create,
+  confirm,
+  cancel,
+  returnGoods: goodsReceiptService.returnGoods,
+};

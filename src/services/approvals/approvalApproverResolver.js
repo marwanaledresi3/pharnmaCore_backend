@@ -11,9 +11,9 @@ async function resolveStepApprover(client, companyId, step, context) {
   let assignedRoleId = null;
 
   if (step.approver_type === 'user') {
-    baseUserId = step.approver_user_id;
+    baseUserId = step.approver_user_id || null;
   } else if (step.approver_type === 'role') {
-    assignedRoleId = step.approver_role_id;
+    assignedRoleId = step.approver_role_id || null;
   } else if (step.approver_type === 'direct_manager') {
     const r = await client.query(
       `SELECT mgr.user_id AS manager_user_id
@@ -86,6 +86,17 @@ async function resolveStepApprover(client, companyId, step, context) {
     baseUserId = ownerRes.rows[0]?.id || null;
   }
 
+  // التحقق من أن المستخدم الأساسي نشط إن وُجد
+  if (baseUserId) {
+    const activeUser = await client.query(
+      `SELECT id FROM users WHERE id = $1 AND company_id = $2 AND is_active = TRUE LIMIT 1`,
+      [baseUserId, companyId]
+    );
+    if (!activeUser.rowCount) {
+      baseUserId = null;
+    }
+  }
+
   // تطبيق التفويض النشط إذا كان المعتمد مستخدماً محدداً
   let assignedUserId = baseUserId;
   let delegatedFromUserId = null;
@@ -98,10 +109,16 @@ async function resolveStepApprover(client, companyId, step, context) {
       baseUserId,
       document_type
     );
-    if (delegation) {
-      assignedUserId = delegation.delegate_user_id;
-      delegatedFromUserId = baseUserId;
-      delegationId = delegation.id;
+    if (delegation && delegation.delegate_user_id && delegation.delegate_user_id !== baseUserId) {
+      const delegateChk = await client.query(
+        `SELECT id FROM users WHERE id = $1 AND company_id = $2 AND is_active = TRUE LIMIT 1`,
+        [delegation.delegate_user_id, companyId]
+      );
+      if (delegateChk.rowCount) {
+        assignedUserId = delegation.delegate_user_id;
+        delegatedFromUserId = baseUserId;
+        delegationId = delegation.id;
+      }
     }
   }
 

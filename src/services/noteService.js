@@ -1,21 +1,22 @@
-
+// services/noteService.js
 const { pool } = require('../config/pool');
 const ApiError = require('../errors/ApiError');
+const Note = require('../models/Note');
+const JournalEntry = require('../models/JournalEntry');
 const NumberingService = require('./numberingService');
 const settingsService = require('./settingsService');
-const JournalEntry = require('../models/JournalEntry');
-const Note = require('../models/Note');
 const {
   round2,
   assertBalanced,
-  requireActiveAccounts,
+  requireActiveAccountsByRole, // ← محدّث (بدلاً من requireActiveAccounts)
   verifyJournalEntry,
   buildNoteLines,
 } = require('./journalHelper');
 
-/**
- * إنشاء رقم الإشعار
- */
+// ═══════════════════════════════════════════════════════════════
+// Helpers
+// ═══════════════════════════════════════════════════════════════
+
 async function generateNoteNumber(client, companyId, noteType) {
   const seqName = noteType === 'credit' ? 'credit_note' : 'debit_note';
   return NumberingService.next(client, companyId, seqName);
@@ -68,30 +69,19 @@ async function create(companyId, userId, payload) {
   }
 
   const client = await pool.connect();
-
   try {
     await client.query('BEGIN');
 
     // التحقق من وجود الطرف
     if (customer_id) {
-      const exists = await Note.customerExists(
-        client,
-        companyId,
-        customer_id
-      );
-
+      const exists = await Note.customerExists(client, companyId, customer_id);
       if (!exists) {
         throw new ApiError(400, 'Customer not found or inactive');
       }
     }
 
     if (supplier_id) {
-      const exists = await Note.supplierExists(
-        client,
-        companyId,
-        supplier_id
-      );
-
+      const exists = await Note.supplierExists(client, companyId, supplier_id);
       if (!exists) {
         throw new ApiError(400, 'Supplier not found or inactive');
       }
@@ -99,12 +89,7 @@ async function create(companyId, userId, payload) {
 
     // التحقق من الفاتورة
     if (invoice_id) {
-      const exists = await Note.invoiceExists(
-        client,
-        companyId,
-        invoice_id
-      );
-
+      const exists = await Note.invoiceExists(client, companyId, invoice_id);
       if (!exists) {
         throw new ApiError(400, 'Invoice not found');
       }
@@ -129,10 +114,7 @@ async function create(companyId, userId, payload) {
       const discountRate = Number(item.discount_rate) || 0;
       const taxRate = Number(item.tax_rate) || 0;
 
-      const discountAmount = round2(
-        (qty * price * discountRate) / 100
-      );
-
+      const discountAmount = round2((qty * price * discountRate) / 100);
       const net = round2(qty * price - discountAmount);
       const taxAmount = round2((net * taxRate) / 100);
       const lineTotal = round2(net + taxAmount);
@@ -147,23 +129,16 @@ async function create(companyId, userId, payload) {
 
     subtotal = round2(subtotal);
     taxTotal = round2(taxTotal);
-
     const total = round2(subtotal + taxTotal);
 
     // إنشاء رقم الإشعار
-    const noteNumber = await generateNoteNumber(
-      client,
-      companyId,
-      note_type
-    );
+    const noteNumber = await generateNoteNumber(client, companyId, note_type);
 
     // تحديد العملة
     let currId = currency_id;
-
     if (!currId) {
       currId = await Note.getCompanyCurrency(client, companyId);
     }
-
     if (!currId) {
       throw new ApiError(400, 'Company currency is not configured');
     }
@@ -194,9 +169,7 @@ async function create(companyId, userId, payload) {
     }
 
     const full = await getById(client, companyId, note.id);
-
     await client.query('COMMIT');
-
     return full;
   } catch (err) {
     await client.query('ROLLBACK');
@@ -207,23 +180,19 @@ async function create(companyId, userId, payload) {
 }
 
 /**
- * تأكيد الإشعار — ينشئ القيد المحاسبي
- */
-
-/**
  * ═══════════════════════════════════════════════════════════════
  * تأكيد الإشعار — محصّن بالكامل
  * ═══════════════════════════════════════════════════════════════
  * 
  * التحققات:
- *  1. قفل الإشعار (FOR UPDATE) — داخل Note.lockById (محمي)
- *  2. التحقق من الحالة (draft)
- *  3. التحقق من الإجماليات (subtotal, taxTotal, total — كلها >= 0)
- *  4. التحقق من الحسابات (موجودة + نشطة)
- *  5. بناء السطور والتحقق من التوازن
- *  6. إنشاء القيد + verify + post
- *  7. تحديث الحالة (مع company_id + status + RETURNING)
+ *   - قفل الإشعار (FOR UPDATE) — داخل Note.lockById (محمي)
+ *   - التحقق من الحالة (draft)
+ *   - التحقق من الإجماليات (subtotal, taxTotal, total — كلها >= 0)
+ *   - التحقق من الحسابات (موجودة + نشطة) — محدّث ليستخدم roleKeys
+ *   - بناء السطور والتحقق من التوازن
+ *   - إنشاء القيد + verify + post
  * 
+ * تحديث الحالة (مع company_id + status + RETURNING)
  * أي فشل → ROLLBACK (الإشعار يبقى draft)
  */
 async function confirm(companyId, userId, id) {
@@ -238,12 +207,15 @@ async function confirm(companyId, userId, id) {
     if (!note) {
       throw new ApiError(404, 'Note not found');
     }
+
     if (note.status === 'confirmed') {
       throw new ApiError(400, 'Note is already confirmed');
     }
+
     if (note.status === 'cancelled') {
       throw new ApiError(400, 'Note is cancelled');
     }
+
     if (note.status !== 'draft') {
       throw new ApiError(400, `Cannot confirm note in status: ${note.status}`);
     }
@@ -256,15 +228,19 @@ async function confirm(companyId, userId, id) {
     if (!Number.isFinite(subtotal) || subtotal < 0) {
       throw new ApiError(400, `المجموع غير صالح (${subtotal})`);
     }
+
     if (!Number.isFinite(taxTotal) || taxTotal < 0) {
       throw new ApiError(400, `الضريبة غير صالحة (${taxTotal})`);
     }
+
     if (!Number.isFinite(total) || total < 0) {
       throw new ApiError(400, `الإجمالي غير صالح (${total})`);
     }
+
     if (total <= 0.01) {
       throw new ApiError(400, 'Note total must be > 0');
     }
+
     if (Math.abs(total - (subtotal + taxTotal)) > 0.01) {
       throw new ApiError(
         500,
@@ -276,44 +252,50 @@ async function confirm(companyId, userId, id) {
     if (!['customer', 'supplier'].includes(note.party_type)) {
       throw new ApiError(400, `party_type غير صالح (${note.party_type})`);
     }
+
     if (!['credit', 'debit'].includes(note.note_type)) {
       throw new ApiError(400, `note_type غير صالح (${note.note_type})`);
     }
 
-    // ═══ 4) التحقق من الحسابات المطلوبة ═══
+    // ═══ 4) التحقق من الحسابات المطلوبة — محدّث ليستخدم roleKeys ═══
     const isCustomer = note.party_type === 'customer';
     const isCredit = note.note_type === 'credit';
 
-    // 4.1) الحسابات الإجبارية
-    const requiredAccounts = ['112', '211']; // ذمم عملاء + ذمم موردين (نحتاج واحدة على الأقل)
-    let counterAccountCode;
-
+    // 4.1) تحديد roleKeys المطلوبة حسب نوع الإشعار
+    let counterRoleKey;
     if (isCustomer && isCredit) {
-      counterAccountCode = await settingsService.get(
-        companyId, 'notes_sales_return_account_code', '411', client
-      );
+      // إشعار دائن لعميل (مردود مبيعات) → SALES_REVENUE
+      counterRoleKey = 'SALES_REVENUE';
     } else if (!isCustomer && isCredit) {
-      counterAccountCode = await settingsService.get(
-        companyId, 'notes_purchase_return_account_code', '511', client
-      );
+      // إشعار دائن لمورد (خصم مورد) → INVENTORY_VARIANCE أو OTHER_EXPENSE
+      counterRoleKey = 'INVENTORY_VARIANCE';
     } else if (isCustomer && !isCredit) {
-      counterAccountCode = await settingsService.get(
-        companyId, 'notes_other_revenue_account_code', '411', client
-      );
+      // إشعار مدين لعميل → OTHER_REVENUE أو SALES_REVENUE
+      counterRoleKey = 'OTHER_REVENUE';
     } else {
-      counterAccountCode = await settingsService.get(
-        companyId, 'notes_other_expense_account_code', '518', client
-      );
+      // إشعار مدين لمورد → OTHER_EXPENSE
+      counterRoleKey = 'OTHER_EXPENSE';
     }
 
-    // 4.2) الحسابات المطلوبة فعلياً (حسب النوع)
-    const actualRequired = [counterAccountCode];
-    if (isCustomer) actualRequired.push('112');
-    else actualRequired.push('211');
+    // 4.2) بناء قائمة roleKeys المطلوبة
+    const requiredRoleKeys = [counterRoleKey];
+    if (isCustomer) {
+      requiredRoleKeys.push('ACCOUNTS_RECEIVABLE');
+    } else {
+      requiredRoleKeys.push('ACCOUNTS_PAYABLE');
+    }
 
-    // 4.3) جلبها والتحقق
-    const accounts = await requireActiveAccounts(
-      client, companyId, actualRequired, 'في الإشعار'
+    // إضافة VAT_OUTPUT إذا كانت هناك ضريبة في إشعار دائن
+    if (isCredit && taxTotal > 0.01) {
+      requiredRoleKeys.push('VAT_OUTPUT');
+    }
+
+    // 4.3) جلب الحسابات عبر roleKeys
+    const accounts = await requireActiveAccountsByRole(
+      client,
+      companyId,
+      requiredRoleKeys,
+      'في الإشعار'
     );
 
     // ═══ 5) بناء السطور والتحقق ═══
@@ -329,7 +311,10 @@ async function confirm(companyId, userId, id) {
 
     // ═══ 6) إنشاء القيد (اختياري حسب الإعدادات) ═══
     const autoJournal = await settingsService.get(
-      companyId, 'notes_auto_journal', true, client
+      companyId,
+      'notes_auto_journal',
+      true,
+      client
     );
 
     let journalEntryId = null;
@@ -393,6 +378,7 @@ async function cancel(companyId, userId, id, reason) {
     if (!note) {
       throw new ApiError(404, 'Note not found');
     }
+
     if (note.status === 'cancelled') {
       throw new ApiError(400, 'Note is already cancelled');
     }
@@ -408,29 +394,32 @@ async function cancel(companyId, userId, id, reason) {
     // لو confirmed → عكس القيد
     if (note.journal_entry_id) {
       const original = await JournalEntry.findById(companyId, note.journal_entry_id);
-      if (original?.lines) {
-        const reversedLines = original.lines.map((line) => ({
-          account_id: line.account_id,
-          debit: Number(line.credit),
-          credit: Number(line.debit),
-          description: `عكس إشعار — ${line.description || ''}`,
-        }));
-
-        // ✅ التحقق من التوازن قبل الإنشاء
-        assertBalanced(reversedLines, 'في عكس الإشعار');
-
-        const reverse = await JournalEntry.create(client, companyId, {
-          entry_date: new Date().toISOString().slice(0, 10),
-          description: `عكس إشعار ${note.note_number}`,
-          source_type: 'adjustment',
-          source_id: id,
-          created_by: userId,
-          lines: reversedLines,
-        });
-
-        await verifyJournalEntry(client, reverse.id, 'في عكس الإشعار');
-        await JournalEntry.post(client, companyId, reverse.id, userId);
+      if (!original) {
+        throw new ApiError(409, `Cannot cancel: original journal entry not found`);
       }
+
+      if (!Array.isArray(original.lines) || original.lines.length === 0) {
+        throw new ApiError(409, 'Cannot cancel: original journal entry has no lines');
+      }
+
+      const reversedLines = original.lines.map((l) => ({
+        account_id: l.account_id,
+        debit: Number(l.credit),
+        credit: Number(l.debit),
+        description: `عكس: ${l.description || ''}`,
+      }));
+
+      const reverse = await JournalEntry.create(client, companyId, {
+        entry_date: new Date().toISOString().slice(0, 10),
+        description: `عكس إشعار ${note.note_number}`,
+        source_type: 'adjustment',
+        source_id: id,
+        created_by: userId,
+        lines: reversedLines,
+      });
+
+      await verifyJournalEntry(client, reverse.id, 'في عكس الإشعار');
+      await JournalEntry.post(client, companyId, reverse.id, userId);
     }
 
     await Note.cancelNote(client, companyId, id, userId, reason, 'confirmed');
@@ -452,12 +441,17 @@ async function cancel(companyId, userId, id, reason) {
     client.release();
   }
 }
+
 /**
  * قائمة الإشعارات
  */
 async function list(companyId, filters = {}) {
   return Note.list(companyId, filters);
 }
+
+// ═══════════════════════════════════════════════════════════════
+// Exports
+// ═══════════════════════════════════════════════════════════════
 
 module.exports = {
   list,

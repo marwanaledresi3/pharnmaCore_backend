@@ -2,37 +2,102 @@
 const ApiError = require('../../errors/ApiError');
 const ApprovalWorkflow = require('../../models/ApprovalWorkflow');
 const { VALID_DOCUMENT_TYPES } = ApprovalWorkflow;
-const { withTenantTx } = require('../treasury/treasuryHelper');
+const { withTenantTx, withTenantRead } = require('../treasury/treasuryHelper');
+
+const VALID_OPERATORS = new Set(['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'in', 'between']);
+const VALID_EXECUTION_MODES = new Set(['sequential', 'parallel']);
+const VALID_PARALLEL_RULES = new Set(['all', 'any_one']);
+const VALID_APPROVER_TYPES = new Set([
+  'user',
+  'role',
+  'direct_manager',
+  'department_manager',
+  'branch_manager',
+]);
 
 async function validateStepsAndConditions(client, companyId, conditions = [], steps = []) {
+  for (const c of conditions) {
+    if (!c || !c.field_name || !VALID_OPERATORS.has(c.operator)) {
+      throw new ApiError(400, `شرط موافقة غير صالح: ${c?.operator || ''}`);
+    }
+  }
+
   for (const s of steps) {
+    if (!s || !VALID_APPROVER_TYPES.has(s.approver_type)) {
+      throw new ApiError(400, `نوع معتمد غير صالح: ${s?.approver_type || ''}`);
+    }
+    if (!s.step_name || !String(s.step_name).trim()) {
+      throw new ApiError(400, 'اسم خطوة الموافقة مطلوب');
+    }
+    const order = Number(s.step_order);
+    if (!Number.isFinite(order) || order <= 0) {
+      throw new ApiError(400, 'ترتيب خطوة الموافقة (step_order) غير صالح');
+    }
+    if (s.execution_mode && !VALID_EXECUTION_MODES.has(s.execution_mode)) {
+      throw new ApiError(400, `نمط تنفيذ غير صالح: ${s.execution_mode}`);
+    }
+    if (s.parallel_completion_rule && !VALID_PARALLEL_RULES.has(s.parallel_completion_rule)) {
+      throw new ApiError(400, `قاعدة إكمال متوازية غير صالحة: ${s.parallel_completion_rule}`);
+    }
+    if (s.min_amount !== undefined && s.min_amount !== null && !Number.isFinite(Number(s.min_amount))) {
+      throw new ApiError(400, 'الحد الأدنى للمبلغ غير صالح');
+    }
+    if (s.max_amount !== undefined && s.max_amount !== null && !Number.isFinite(Number(s.max_amount))) {
+      throw new ApiError(400, 'الحد الأقصى للمبلغ غير صالح');
+    }
+    if (
+      s.min_amount !== undefined &&
+      s.min_amount !== null &&
+      s.max_amount !== undefined &&
+      s.max_amount !== null &&
+      Number(s.min_amount) > Number(s.max_amount)
+    ) {
+      throw new ApiError(400, 'الحد الأدنى للمبلغ لا يمكن أن يتجاوز الحد الأقصى');
+    }
+
     if (s.approver_type === 'user') {
+      if (!s.approver_user_id) {
+        throw new ApiError(400, 'المستخدم المعتمد مطلوب لهذه الخطوة');
+      }
       const u = await client.query(
-        `SELECT id FROM users WHERE id = $1 AND company_id = $2`,
+        `SELECT id FROM users WHERE id = $1 AND company_id = $2 AND is_active = TRUE`,
         [s.approver_user_id, companyId]
       );
-      if (!u.rowCount) throw new ApiError(400, 'المستخدم المعتمد المحدد غير موجود في هذه الشركة');
+      if (!u.rowCount) {
+        throw new ApiError(400, 'المستخدم المعتمد المحدد غير موجود أو غير نشط في هذه الشركة');
+      }
     }
+
     if (s.approver_type === 'role') {
+      if (!s.approver_role_id) {
+        throw new ApiError(400, 'الدور الوظيفي المعتمد مطلوب لهذه الخطوة');
+      }
       const r = await client.query(
         `SELECT id FROM roles WHERE id = $1 AND company_id = $2`,
         [s.approver_role_id, companyId]
       );
-      if (!r.rowCount) throw new ApiError(400, 'الدور الوظيفي المعتمد غير موجود في هذه الشركة');
+      if (!r.rowCount) {
+        throw new ApiError(400, 'الدور الوظيفي المعتمد غير موجود في هذه الشركة');
+      }
     }
   }
 }
 
-const list = async (companyId, filters) => ApprovalWorkflow.list(companyId, filters);
+const list = async (companyId, filters) =>
+  withTenantRead(companyId, (client) => ApprovalWorkflow.list(companyId, filters, client));
 
-const getById = async (companyId, id) => {
-  const wf = await ApprovalWorkflow.findById(null, companyId, id);
-  if (!wf) throw new ApiError(404, 'قالب الموافقة غير موجود');
-  return wf;
-};
+const getById = async (companyId, id) =>
+  withTenantRead(companyId, async (client) => {
+    const wf = await ApprovalWorkflow.findById(client, companyId, id);
+    if (!wf) throw new ApiError(404, 'قالب الموافقة غير موجود');
+    return wf;
+  });
 
-const create = async (companyId, userId, payload) => {
+const create = async (companyId, userId, payload = {}) => {
   return withTenantTx(companyId, userId, async (client) => {
+    if (!payload.name || !String(payload.name).trim()) {
+      throw new ApiError(400, 'اسم قالب الموافقة مطلوب');
+    }
     if (!payload.document_type || !VALID_DOCUMENT_TYPES.includes(payload.document_type)) {
       throw new ApiError(400, `نوع مستند غير صالح: ${payload.document_type}`);
     }
@@ -106,7 +171,7 @@ const create = async (companyId, userId, payload) => {
   });
 };
 
-const update = async (companyId, userId, id, payload) => {
+const update = async (companyId, userId, id, payload = {}) => {
   return withTenantTx(companyId, userId, async (client) => {
     const lock = await client.query(
       `SELECT * FROM approval_workflows WHERE id = $1 AND company_id = $2 FOR UPDATE`,
@@ -114,8 +179,17 @@ const update = async (companyId, userId, id, payload) => {
     );
     if (!lock.rowCount) throw new ApiError(404, 'قالب الموافقة غير موجود');
 
+    if (payload.name !== undefined && !String(payload.name).trim()) {
+      throw new ApiError(400, 'اسم قالب الموافقة لا يمكن أن يكون فارغاً');
+    }
     if (payload.document_type !== undefined && !VALID_DOCUMENT_TYPES.includes(payload.document_type)) {
       throw new ApiError(400, `نوع مستند غير صالح: ${payload.document_type}`);
+    }
+
+    const conditions = Array.isArray(payload.conditions) ? payload.conditions : [];
+    const steps = Array.isArray(payload.steps) ? payload.steps : [];
+    if (Array.isArray(payload.conditions) || Array.isArray(payload.steps)) {
+      await validateStepsAndConditions(client, companyId, conditions, steps);
     }
 
     await client.query(
@@ -150,7 +224,7 @@ const update = async (companyId, userId, id, payload) => {
         `DELETE FROM approval_workflow_conditions WHERE workflow_id = $1 AND company_id = $2`,
         [id, companyId]
       );
-      for (const c of payload.conditions) {
+      for (const c of conditions) {
         await client.query(
           `INSERT INTO approval_workflow_conditions (company_id, workflow_id, field_name, operator, value_json)
            VALUES ($1,$2,$3,$4,$5::jsonb)`,
@@ -160,12 +234,11 @@ const update = async (companyId, userId, id, payload) => {
     }
 
     if (Array.isArray(payload.steps)) {
-      await validateStepsAndConditions(client, companyId, [], payload.steps);
       await client.query(
         `DELETE FROM approval_workflow_steps WHERE workflow_id = $1 AND company_id = $2`,
         [id, companyId]
       );
-      for (const s of payload.steps) {
+      for (const s of steps) {
         await client.query(
           `INSERT INTO approval_workflow_steps (
              company_id, workflow_id, step_order, step_name,
@@ -208,12 +281,19 @@ const remove = async (companyId, userId, id) => {
     if (used.rowCount) {
       throw new ApiError(400, 'لا يمكن حذف قالب مرتبط بطلبات موافقة نشطة — قم بتعطيله بدلاً من حذفه');
     }
-    const del = await client.query(
-      `DELETE FROM approval_workflows WHERE id = $1 AND company_id = $2 RETURNING id`,
-      [id, companyId]
-    );
-    if (!del.rowCount) throw new ApiError(404, 'قالب الموافقة غير موجود');
-    return { id, deleted: true };
+    try {
+      const del = await client.query(
+        `DELETE FROM approval_workflows WHERE id = $1 AND company_id = $2 RETURNING id`,
+        [id, companyId]
+      );
+      if (!del.rowCount) throw new ApiError(404, 'قالب الموافقة غير موجود');
+      return { id, deleted: true };
+    } catch (err) {
+      if (err.code === '23503') {
+        throw new ApiError(409, 'لا يمكن حذف القالب لارتباطه بسجلات موافقة سابقة — قم بتعطيله بدلاً من حذفه');
+      }
+      throw err;
+    }
   });
 };
 

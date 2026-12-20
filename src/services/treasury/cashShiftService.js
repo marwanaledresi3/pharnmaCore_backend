@@ -4,17 +4,16 @@ const CashRegisterShift = require('../../models/CashRegisterShift');
 const JournalEntry = require('../../models/JournalEntry');
 const NumberingService = require('../numberingService');
 const { assertBalanced, verifyJournalEntry } = require('../journalHelper');
+const { resolveAccount } = require('../accountResolver');
 const {
   withTenantTx,
   withTenantRead,
   round2,
-  resolveOrEnsureAccount,
   todayDb,
 } = require('./treasuryHelper');
 const approvalEngine = require('../approvals/approvalEngineService');
 
 async function assertUserHasRegisterAccess(client, companyId, userId, cashRegisterId, actionCol) {
-  // التحقق من جدول cash_register_users أو كونه المسؤول الافتراضي على الصندوق
   const r = await client.query(
     `SELECT cru.*
      FROM cash_register_users cru
@@ -36,7 +35,6 @@ async function assertUserHasRegisterAccess(client, companyId, userId, cashRegist
     return;
   }
 
-  // السماح لمدير الصناديق / Owner إذا كان يملك دوراً إدارياً
   const roleRes = await client.query(
     `SELECT 1
      FROM user_roles ur
@@ -50,25 +48,25 @@ async function assertUserHasRegisterAccess(client, companyId, userId, cashRegist
   }
 }
 
-const list = async (companyId, filters) => CashRegisterShift.list(companyId, filters);
+const list = async (companyId, filters) =>
+  withTenantRead(companyId, (client) => CashRegisterShift.list(companyId, filters, client));
 
-const getById = async (companyId, id) => {
-  const shift = await CashRegisterShift.findById(null, companyId, id);
-  if (!shift) throw new ApiError(404, 'الوردية غير موجودة');
-  return shift;
-};
+const getById = async (companyId, id) =>
+  withTenantRead(companyId, async (client) => {
+    const shift = await CashRegisterShift.findById(client, companyId, id);
+    if (!shift) throw new ApiError(404, 'الوردية غير موجودة');
+    return shift;
+  });
 
-const getActiveForRegister = async (companyId, cashRegisterId) => {
-  return CashRegisterShift.findOpenByRegister(null, companyId, cashRegisterId);
-};
+const getActiveForRegister = async (companyId, cashRegisterId) =>
+  withTenantRead(companyId, (client) =>
+    CashRegisterShift.findOpenByRegister(client, companyId, cashRegisterId)
+  );
 
 const listAuthorizedRegisters = async (companyId, userId) => {
   return withTenantRead(companyId, async (client) => {
     const isAdminRes = await client.query(
-      `SELECT 1 FROM user_roles ur
-       JOIN roles ro ON ro.id = ur.role_id
-       WHERE ur.user_id = $1 AND ro.company_id = $2 AND ro.name IN ('Owner', 'Admin', 'Manager')
-       LIMIT 1`,
+      `SELECT 1 FROM user_roles ur JOIN roles ro ON ro.id = ur.role_id WHERE ur.user_id = $1 AND ro.company_id = $2 AND ro.name IN ('Owner', 'Admin', 'Manager') LIMIT 1`,
       [userId, companyId]
     );
 
@@ -105,6 +103,10 @@ const listAuthorizedRegisters = async (companyId, userId) => {
 };
 
 const assignUsers = async (companyId, userId, cashRegisterId, users) => {
+  if (!Array.isArray(users) || users.length === 0) {
+    throw new ApiError(400, 'يجب تحديد مستخدم واحد على الأقل');
+  }
+
   return withTenantTx(companyId, userId, async (client) => {
     const reg = await client.query(
       `SELECT id FROM cash_registers WHERE id = $1 AND company_id = $2 FOR UPDATE`,
@@ -172,15 +174,19 @@ const openShift = async (companyId, userId, payload) => {
       throw new ApiError(409, `يوجد وردية مفتوحة بالفعل لهذا الصندوق (${existingOpen.shift_number})`);
     }
 
-    // الرصيد الافتتاحي للوردية يأتي من رصيد الصندوق الفعلي أو آخر وردية مغلقة
     let openingBalance;
     if (payload.opening_balance !== undefined && payload.opening_balance !== null) {
       openingBalance = round2(payload.opening_balance);
-      if (openingBalance < 0) throw new ApiError(400, 'الرصيد الافتتاحي لا يمكن أن يكون سالباً');
+      if (!Number.isFinite(openingBalance) || openingBalance < 0) {
+        throw new ApiError(400, 'الرصيد الافتتاحي لا يمكن أن يكون سالباً');
+      }
     } else {
       const balRes = await client.query(
-        `SELECT current_balance FROM v_cash_register_balances WHERE cash_register_id = $1`,
-        [cash_register_id]
+        `SELECT vb.current_balance
+         FROM v_cash_register_balances vb
+         JOIN cash_registers cr ON cr.id = vb.cash_register_id
+         WHERE vb.cash_register_id = $1 AND cr.company_id = $2`,
+        [cash_register_id, companyId]
       );
       openingBalance = round2(balRes.rows[0]?.current_balance ?? reg.opening_balance ?? 0);
     }
@@ -209,7 +215,7 @@ const closeShift = async (companyId, userId, shiftId, payload) => {
       `SELECT s.*, cr.branch_id, cr.currency_id, cr.name AS register_name
        FROM cash_register_shifts s
        JOIN cash_registers cr ON cr.id = s.cash_register_id
-       WHERE s.id = $1 AND s.company_id = $2
+       WHERE s.id = $1 AND s.company_id = $2 AND cr.company_id = $2
        FOR UPDATE OF s`,
       [shiftId, companyId]
     );
@@ -302,7 +308,7 @@ const approveClose = async (companyId, userId, shiftId, payload = {}) => {
       `SELECT s.*, cr.account_id AS cash_gl_account_id, cr.name AS register_name
        FROM cash_register_shifts s
        JOIN cash_registers cr ON cr.id = s.cash_register_id
-       WHERE s.id = $1 AND s.company_id = $2
+       WHERE s.id = $1 AND s.company_id = $2 AND cr.company_id = $2
        FOR UPDATE OF s`,
       [shiftId, companyId]
     );
@@ -313,16 +319,18 @@ const approveClose = async (companyId, userId, shiftId, payload = {}) => {
       throw new ApiError(400, 'الوردية ليست في انتظار مراجعة الإغلاق');
     }
 
+    await assertUserHasRegisterAccess(client, companyId, userId, shift.cash_register_id, 'can_approve_shift');
+
     if (shift.approval_request_id) {
       const arRes = await client.query(
         `SELECT status FROM approval_requests WHERE id = $1 AND company_id = $2`,
         [shift.approval_request_id, companyId]
       );
       const arStatus = arRes.rows[0]?.status;
-      if (arStatus && arStatus !== 'approved') {
+      if (!arStatus || arStatus !== 'approved') {
         throw new ApiError(
           400,
-          `إغلاق الوردية خاضع لمحرك الموافقات وحالته الحالية "${arStatus}" — يجب اعتماده أولاً من مركز الموافقات`
+          `إغلاق الوردية خاضع لمحرك الموافقات وحالته الحالية "${arStatus || 'unknown'}" — يجب اعتماده أولاً من مركز الموافقات`
         );
       }
     }
@@ -330,22 +338,19 @@ const approveClose = async (companyId, userId, shiftId, payload = {}) => {
     const diff = round2(
       Number(shift.actual_closing_balance) - Number(shift.expected_closing_balance)
     );
-
     let varianceJeId = null;
 
-    // إذا كان هناك عجز أو زيادة، نُنشئ قيد تسوية تلقائي
     if (Math.abs(diff) > 0.01) {
+      if (!shift.cash_gl_account_id) {
+        throw new ApiError(400, 'الصندوق النقدي لا يملك حساباً محاسبياً مرتبطاً لتسوية الفروق');
+      }
+
       const entryDate = await todayDb(client);
       let lines;
 
       if (diff < 0) {
         const shortageAmt = round2(Math.abs(diff));
-        const shortageAccountId = await resolveOrEnsureAccount(client, companyId, {
-          code: '5189',
-          name: 'عجز الصناديق النقدية',
-          accountType: 'expense',
-          parentCode: '5000',
-        });
+        const shortageAccountId = await resolveAccount(client, companyId, 'CASH_SHORTAGE_EXPENSE');
         lines = [
           {
             account_id: shortageAccountId,
@@ -362,12 +367,7 @@ const approveClose = async (companyId, userId, shiftId, payload = {}) => {
         ];
       } else {
         const overageAmt = round2(diff);
-        const overageAccountId = await resolveOrEnsureAccount(client, companyId, {
-          code: '4189',
-          name: 'زيادة الصناديق النقدية',
-          accountType: 'revenue',
-          parentCode: '4000',
-        });
+        const overageAccountId = await resolveAccount(client, companyId, 'CASH_OVERAGE_INCOME');
         lines = [
           {
             account_id: shift.cash_gl_account_id,
@@ -394,6 +394,7 @@ const approveClose = async (companyId, userId, shiftId, payload = {}) => {
         created_by: userId,
         lines,
       });
+
       await verifyJournalEntry(client, je.id, 'في قيد تسوية فرق الوردية');
       await JournalEntry.post(client, companyId, je.id, userId);
       varianceJeId = je.id;
@@ -413,7 +414,6 @@ const approveClose = async (companyId, userId, shiftId, payload = {}) => {
     return CashRegisterShift.findById(client, companyId, shiftId);
   });
 };
-
 
 module.exports = {
   list,

@@ -1,23 +1,25 @@
 // models/Report.js
 const { pool } = require('../config/pool');
+const { resolveAccountTreeIds } = require('../services/accountResolver');
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 /* ============================================================
- * Helper: يبني قائمة معرّفات حساب + أبنائه (recursive)
+ * Helper: يبني قائمة معرّفات حساب + أبنائه (recursive) عبر UUID
  * ============================================================ */
-async function accountTreeIds(companyId, code) {
-  const r = await pool.query(
+async function accountTreeIdsByUuid(companyId, accountId, client = null) {
+  const db = client || pool;
+  const r = await db.query(
     `WITH RECURSIVE tree AS (
        SELECT id FROM chart_of_accounts
-       WHERE company_id = $1 AND code = $2
+       WHERE id = $1 AND company_id = $2
        UNION ALL
        SELECT c.id FROM chart_of_accounts c
        JOIN tree t ON c.parent_id = t.id
-       WHERE c.company_id = $1
+       WHERE c.company_id = $2
      )
      SELECT id FROM tree`,
-    [companyId, code]
+    [accountId, companyId]
   );
   return r.rows.map((x) => x.id);
 }
@@ -26,13 +28,19 @@ class Report {
   /* ============================================================
    * Dashboard
    * ============================================================ */
-  static async dashboard(companyId, { as_of = null } = {}) {
+  static async dashboard(companyId, { as_of = null } = {}, client = null) {
+    const db = client || pool;
+    const asOf = as_of || null;
+
     const [arIds, apIds, cashIds, bankIds] = await Promise.all([
-      accountTreeIds(companyId, '112'),
-      accountTreeIds(companyId, '211'),
-      accountTreeIds(companyId, '1111'),
-      accountTreeIds(companyId, '1112'),
+      resolveAccountTreeIds(db, companyId, 'ACCOUNTS_RECEIVABLE'),
+      resolveAccountTreeIds(db, companyId, 'ACCOUNTS_PAYABLE'),
+      resolveAccountTreeIds(db, companyId, 'CASH_MAIN'),
+      resolveAccountTreeIds(db, companyId, 'BANK_DEFAULT'),
     ]);
+
+    const dateRef = asOf ? `$2::date` : `CURRENT_DATE`;
+    const invParams = asOf ? [companyId, asOf] : [companyId];
 
     const [
       salesToday, salesMonth,
@@ -42,31 +50,31 @@ class Report {
       lowStockCount, expiringCount,
       overdueInvoices,
     ] = await Promise.all([
-      pool.query(
+      db.query(
         `SELECT COUNT(*)::int AS count, COALESCE(SUM(total), 0)::numeric AS amount
          FROM invoices
          WHERE company_id = $1 AND invoice_type = 'sales'
-           AND invoice_date = CURRENT_DATE AND status <> 'cancelled'`,
-        [companyId]
+           AND invoice_date = ${dateRef} AND status <> 'cancelled'`,
+        invParams
       ),
-      pool.query(
+      db.query(
         `SELECT COUNT(*)::int AS count, COALESCE(SUM(total), 0)::numeric AS amount
          FROM invoices
          WHERE company_id = $1 AND invoice_type = 'sales'
-           AND DATE_TRUNC('month', invoice_date) = DATE_TRUNC('month', CURRENT_DATE)
+           AND DATE_TRUNC('month', invoice_date) = DATE_TRUNC('month', ${dateRef})
            AND status <> 'cancelled'`,
-        [companyId]
+        invParams
       ),
-      pool.query(
+      db.query(
         `SELECT COUNT(*)::int AS count, COALESCE(SUM(total), 0)::numeric AS amount
          FROM invoices
          WHERE company_id = $1 AND invoice_type = 'purchase'
-           AND DATE_TRUNC('month', invoice_date) = DATE_TRUNC('month', CURRENT_DATE)
+           AND DATE_TRUNC('month', invoice_date) = DATE_TRUNC('month', ${dateRef})
            AND status <> 'cancelled'`,
-        [companyId]
+        invParams
       ),
       arIds.length
-        ? pool.query(
+        ? db.query(
             `SELECT COALESCE(SUM(jel.debit - jel.credit), 0)::numeric AS balance
              FROM journal_entry_lines jel
              JOIN journal_entries je ON je.id = jel.journal_entry_id
@@ -76,7 +84,7 @@ class Report {
           )
         : Promise.resolve({ rows: [{ balance: 0 }] }),
       apIds.length
-        ? pool.query(
+        ? db.query(
             `SELECT COALESCE(SUM(jel.credit - jel.debit), 0)::numeric AS balance
              FROM journal_entry_lines jel
              JOIN journal_entries je ON je.id = jel.journal_entry_id
@@ -86,7 +94,7 @@ class Report {
           )
         : Promise.resolve({ rows: [{ balance: 0 }] }),
       cashIds.length
-        ? pool.query(
+        ? db.query(
             `SELECT COALESCE(SUM(jel.debit - jel.credit), 0)::numeric AS balance
              FROM journal_entry_lines jel
              JOIN journal_entries je ON je.id = jel.journal_entry_id
@@ -96,7 +104,7 @@ class Report {
           )
         : Promise.resolve({ rows: [{ balance: 0 }] }),
       bankIds.length
-        ? pool.query(
+        ? db.query(
             `SELECT COALESCE(SUM(jel.debit - jel.credit), 0)::numeric AS balance
              FROM journal_entry_lines jel
              JOIN journal_entries je ON je.id = jel.journal_entry_id
@@ -105,35 +113,39 @@ class Report {
             [companyId, bankIds]
           )
         : Promise.resolve({ rows: [{ balance: 0 }] }),
-      pool.query(
+      db.query(
         `SELECT COUNT(*)::int AS count
          FROM products p
          WHERE p.company_id = $1 AND p.is_active = TRUE
-           AND COALESCE((SELECT SUM(quantity) FROM product_batches WHERE product_id = p.id), 0) < p.min_stock_level`,
+           AND COALESCE((
+             SELECT SUM(pb.quantity)
+             FROM product_batches pb
+             WHERE pb.product_id = p.id AND pb.company_id = p.company_id
+           ), 0) < p.min_stock_level`,
         [companyId]
       ),
-      pool.query(
+      db.query(
         `SELECT COUNT(*)::int AS count
          FROM product_batches
          WHERE company_id = $1 AND quantity > 0
            AND expiry_date BETWEEN CURRENT_DATE AND CURRENT_DATE + INTERVAL '30 days'`,
         [companyId]
       ),
-      pool.query(
+      db.query(
         `SELECT COUNT(*)::int AS count, COALESCE(SUM(total - paid_amount), 0)::numeric AS amount
          FROM invoices
          WHERE company_id = $1 AND status IN ('unpaid', 'partial')
-           AND due_date < CURRENT_DATE`,
-        [companyId]
+           AND due_date < ${dateRef}`,
+        invParams
       ),
     ]);
 
-    const returnsMonth = await pool.query(
+    const returnsMonth = await db.query(
       `SELECT COUNT(*)::int AS count, COALESCE(SUM(total), 0)::numeric AS amount
        FROM returns
        WHERE company_id = $1 AND status = 'confirmed'
-         AND DATE_TRUNC('month', return_date) = DATE_TRUNC('month', CURRENT_DATE)`,
-      [companyId]
+         AND DATE_TRUNC('month', return_date) = DATE_TRUNC('month', ${dateRef})`,
+      invParams
     );
 
     return {
@@ -153,9 +165,9 @@ class Report {
 
   /* ============================================================
    * Balance Sheet — INNER JOIN + أرباح محتجزة
-   * ✅ FIX #6: يحسب net_profit (revenue - expense) ويضيفه لـ equity
    * ============================================================ */
-  static async balanceSheet(companyId, { date_to } = {}) {
+  static async balanceSheet(companyId, { date_to } = {}, client = null) {
+    const db = client || pool;
     const params = [companyId];
     const conds = ['je.company_id = $1', `je.status = 'posted'`];
     if (date_to) {
@@ -163,7 +175,7 @@ class Report {
       conds.push(`je.entry_date <= $${params.length}`);
     }
 
-    const r = await pool.query(
+    const r = await db.query(
       `SELECT a.account_type, a.code, a.name,
               COALESCE(SUM(jel.debit - jel.credit), 0)::numeric AS balance
        FROM chart_of_accounts a
@@ -185,7 +197,7 @@ class Report {
 
     for (const row of r.rows) {
       if (row.account_type === 'revenue') {
-        totalRevenue += -Number(row.balance);  // revenue له رصيد credit
+        totalRevenue += -Number(row.balance);
         continue;
       }
       if (row.account_type === 'expense') {
@@ -208,7 +220,6 @@ class Report {
       else equity.push(item);
     }
 
-    // ✅ FIX #6: أرباح محتجزة
     const netProfit = round2(totalRevenue - totalExpense);
     if (Math.abs(netProfit) > 0.01) {
       equity.push({
@@ -240,14 +251,15 @@ class Report {
   /* ============================================================
    * Income Statement — INNER JOIN
    * ============================================================ */
-  static async incomeStatement(companyId, { date_from, date_to }) {
+  static async incomeStatement(companyId, { date_from, date_to } = {}, client = null) {
+    const db = client || pool;
     const params = [companyId];
     const conds = ['je.company_id = $1', `je.status = 'posted'`];
 
     if (date_from) { params.push(date_from); conds.push(`je.entry_date >= $${params.length}`); }
     if (date_to)   { params.push(date_to);   conds.push(`je.entry_date <= $${params.length}`); }
 
-    const r = await pool.query(
+    const r = await db.query(
       `SELECT a.account_type, a.code, a.name,
               COALESCE(SUM(jel.debit - jel.credit), 0)::numeric AS balance
        FROM chart_of_accounts a
@@ -294,13 +306,11 @@ class Report {
 
   /* ============================================================
    * General Ledger
-   * ✅ FIX #3: استعلامان بدلاً من N+1
-   * ✅ FIX #2: running_balance يبدأ من opening_balance
    * ============================================================ */
-  static async generalLedger(companyId, { date_from, date_to, account_type } = {}) {
-    // ─── 1) جلب كل السطور في استعلام واحد ─────────────────────────────
+  static async generalLedger(companyId, { date_from, date_to, account_type } = {}, client = null) {
+    const db = client || pool;
     const lineParams = [companyId];
-    const lineConds = ['a.company_id = $1', `je.status = 'posted'`];
+    const lineConds = ['a.company_id = $1', 'je.company_id = $1', `je.status = 'posted'`];
 
     if (account_type) {
       lineParams.push(account_type);
@@ -315,7 +325,7 @@ class Report {
       lineConds.push(`je.entry_date <= $${lineParams.length}`);
     }
 
-    const allLines = await pool.query(
+    const allLines = await db.query(
       `SELECT
          a.id AS account_id,
          a.code,
@@ -336,7 +346,6 @@ class Report {
       lineParams
     );
 
-    // ─── 2) تجميع حسب الحساب ─────────────────────────────────────────
     const byAccount = new Map();
     for (const row of allLines.rows) {
       if (!byAccount.has(row.account_id)) {
@@ -364,11 +373,11 @@ class Report {
       });
     }
 
-    // ─── 3) opening_balance (استعلام واحد لكل الحسابات) ───────────────
     if (date_from) {
       const obParams = [companyId, date_from];
       const obConds = [
         'a.company_id = $1',
+        'je.company_id = $1',
         `je.status = 'posted'`,
         `je.entry_date < $2`,
       ];
@@ -377,7 +386,7 @@ class Report {
         obConds.push(`a.account_type = $${obParams.length}`);
       }
 
-      const opening = await pool.query(
+      const opening = await db.query(
         `SELECT a.id AS account_id,
                 COALESCE(SUM(jel.debit - jel.credit), 0)::numeric AS bal
          FROM chart_of_accounts a
@@ -395,7 +404,6 @@ class Report {
       }
     }
 
-    // ─── 4) running_balance (بدءاً من opening_balance) ────────────────
     for (const bucket of byAccount.values()) {
       let balance = bucket.opening_balance;
       for (const line of bucket.lines) {
@@ -405,13 +413,9 @@ class Report {
       bucket.running_balance = round2(balance);
     }
 
-    // ─── 5) تحويل إلى مصفوفة (استبعاد الحسابات الفارغة) ───────────────
     const result = [];
     for (const bucket of byAccount.values()) {
-      if (
-        bucket.lines.length === 0 &&
-        Math.abs(bucket.closing_balance || bucket.running_balance) < 0.01
-      ) {
+      if (bucket.lines.length === 0 && Math.abs(bucket.running_balance) < 0.01) {
         continue;
       }
       result.push({
@@ -425,15 +429,11 @@ class Report {
     return result;
   }
 
-  /**
-   * كشف حساب واحد (يستخدمه `generalLedger` كـ helper أو خارجياً).
-   * ✅ FIX #2: running_balance يبدأ من opening_balance
-   */
-  static async accountLedger(companyId, accountId, { date_from, date_to } = {}) {
-    // 1) opening_balance أولاً
+  static async accountLedger(companyId, accountId, { date_from, date_to } = {}, client = null) {
+    const db = client || pool;
     let openingBalance = 0;
     if (date_from) {
-      const ob = await pool.query(
+      const ob = await db.query(
         `SELECT COALESCE(SUM(jel.debit - jel.credit), 0)::numeric AS bal
          FROM journal_entry_lines jel
          JOIN journal_entries je ON je.id = jel.journal_entry_id
@@ -446,7 +446,6 @@ class Report {
       openingBalance = Number(ob.rows[0].bal);
     }
 
-    // 2) السطور
     const params = [accountId, companyId];
     const conds = [
       'jel.account_id = $1',
@@ -456,7 +455,7 @@ class Report {
     if (date_from) { params.push(date_from); conds.push(`je.entry_date >= $${params.length}`); }
     if (date_to)   { params.push(date_to);   conds.push(`je.entry_date <= $${params.length}`); }
 
-    const r = await pool.query(
+    const r = await db.query(
       `SELECT je.id AS journal_entry_id, je.entry_number, je.entry_date,
               je.description AS entry_description, jel.description AS line_description,
               jel.debit, jel.credit
@@ -467,7 +466,6 @@ class Report {
       params
     );
 
-    // 3) running_balance بدءاً من opening_balance
     let balance = openingBalance;
     const lines = r.rows.map((row) => {
       balance += Number(row.debit) - Number(row.credit);
@@ -483,12 +481,12 @@ class Report {
 
   /* ============================================================
    * AR Aging
-   * ✅ FIX #5: الرصيد التاريخي — يستخدم payments حتى as_of_date
    * ============================================================ */
-  static async arAging(companyId, { as_of_date } = {}) {
+  static async arAging(companyId, { as_of_date } = {}, client = null) {
+    const db = client || pool;
     const asOf = as_of_date || new Date().toISOString().slice(0, 10);
 
-    const r = await pool.query(
+    const r = await db.query(
       `SELECT
          c.id AS customer_id,
          c.name AS customer_name,
@@ -499,15 +497,17 @@ class Report {
          (i.total - COALESCE((
            SELECT SUM(p.amount) FROM payments p
            WHERE p.invoice_id = i.id
+             AND p.company_id = i.company_id
+             AND COALESCE(p.status, 'posted') <> 'cancelled'
              AND p.payment_date <= $1::date
          ), 0))::numeric AS balance,
          GREATEST(0, ($1::date - i.due_date::date)) AS days_overdue
        FROM invoices i
-       JOIN customers c ON c.id = i.customer_id
+       JOIN customers c ON c.id = i.customer_id AND c.company_id = i.company_id
        WHERE i.company_id = $2
          AND i.invoice_type = 'sales'
          AND i.status IN ('unpaid', 'partial', 'paid')
-         AND i.invoice_date < ($1::date + INTERVAL '1 day')
+         AND i.invoice_date <= $1::date
        ORDER BY c.name, i.due_date`,
       [asOf, companyId]
     );
@@ -515,7 +515,7 @@ class Report {
     const byCustomer = {};
     for (const row of r.rows) {
       const bal = Number(row.balance);
-      if (Math.abs(bal) < 0.01) continue;  // تخطّي الفواتير المدفوعة قبل as_of
+      if (Math.abs(bal) < 0.01) continue;
 
       const key = row.customer_id;
       if (!byCustomer[key]) {
@@ -533,7 +533,6 @@ class Report {
       }
 
       const days = Number(row.days_overdue || 0);
-
       if (days <= 0) byCustomer[key].current += bal;
       else if (days <= 30) byCustomer[key].days_1_30 += bal;
       else if (days <= 60) byCustomer[key].days_31_60 += bal;
@@ -551,7 +550,6 @@ class Report {
       });
     }
 
-    // ✅ round2 على كل المبالغ
     const customers = Object.values(byCustomer).map((c) => ({
       ...c,
       current: round2(c.current),
@@ -574,8 +572,6 @@ class Report {
       },
       { current: 0, days_1_30: 0, days_31_60: 0, days_61_90: 0, days_over_90: 0, total: 0 }
     );
-
-    // round2 على totals
     for (const k of Object.keys(totals)) totals[k] = round2(totals[k]);
 
     return { as_of_date: asOf, customers, totals };
@@ -583,12 +579,12 @@ class Report {
 
   /* ============================================================
    * AP Aging
-   * ✅ FIX #5: نفس منهج AR
    * ============================================================ */
-  static async apAging(companyId, { as_of_date } = {}) {
+  static async apAging(companyId, { as_of_date } = {}, client = null) {
+    const db = client || pool;
     const asOf = as_of_date || new Date().toISOString().slice(0, 10);
 
-    const r = await pool.query(
+    const r = await db.query(
       `SELECT
          s.id AS supplier_id,
          s.name AS supplier_name,
@@ -599,11 +595,13 @@ class Report {
          (i.total - COALESCE((
            SELECT SUM(p.amount) FROM payments p
            WHERE p.invoice_id = i.id
+             AND p.company_id = i.company_id
+             AND COALESCE(p.status, 'posted') <> 'cancelled'
              AND p.payment_date <= $1::date
          ), 0))::numeric AS balance,
          GREATEST(0, ($1::date - i.due_date::date)) AS days_overdue
        FROM invoices i
-       JOIN suppliers s ON s.id = i.supplier_id
+       JOIN suppliers s ON s.id = i.supplier_id AND s.company_id = i.company_id
        WHERE i.company_id = $2
          AND i.invoice_type = 'purchase'
          AND i.status IN ('unpaid', 'partial', 'paid')
@@ -633,7 +631,6 @@ class Report {
       }
 
       const days = Number(row.days_overdue || 0);
-
       if (days <= 0) bySupplier[key].current += bal;
       else if (days <= 30) bySupplier[key].days_1_30 += bal;
       else if (days <= 60) bySupplier[key].days_31_60 += bal;
@@ -673,7 +670,6 @@ class Report {
       },
       { current: 0, days_1_30: 0, days_31_60: 0, days_61_90: 0, days_over_90: 0, total: 0 }
     );
-
     for (const k of Object.keys(totals)) totals[k] = round2(totals[k]);
 
     return { as_of_date: asOf, suppliers, totals };
@@ -682,7 +678,8 @@ class Report {
   /* ============================================================
    * Sales Report — parameterized
    * ============================================================ */
-  static async salesReport(companyId, { date_from, date_to, group_by = 'day' }) {
+  static async salesReport(companyId, { date_from, date_to, group_by = 'day' } = {}, client = null) {
+    const db = client || pool;
     const params = [companyId];
     const conds = [
       `i.company_id = $1`,
@@ -700,7 +697,7 @@ class Report {
       default:      groupExpr = `i.invoice_date`;
     }
 
-    const byDate = await pool.query(
+    const byDate = await db.query(
       `SELECT ${groupExpr} AS period,
               COUNT(*)::int AS invoices_count,
               COALESCE(SUM(i.total), 0)::numeric AS total_sales,
@@ -712,11 +709,11 @@ class Report {
       params
     );
 
-    const byCustomer = await pool.query(
+    const byCustomer = await db.query(
       `SELECT c.id, c.name, COUNT(i.id)::int AS invoices_count,
               COALESCE(SUM(i.total), 0)::numeric AS total
        FROM invoices i
-       JOIN customers c ON c.id = i.customer_id
+       JOIN customers c ON c.id = i.customer_id AND c.company_id = i.company_id
        WHERE ${conds.join(' AND ')}
        GROUP BY c.id, c.name
        ORDER BY total DESC
@@ -732,13 +729,13 @@ class Report {
     if (date_from) { prodParams.push(date_from); prodConds.push(`so.order_date >= $${prodParams.length}`); }
     if (date_to)   { prodParams.push(date_to);   prodConds.push(`so.order_date <= $${prodParams.length}`); }
 
-    const byProduct = await pool.query(
+    const byProduct = await db.query(
       `SELECT p.id, p.name, p.sku,
               SUM(soi.quantity)::numeric AS quantity_sold,
               SUM(soi.line_total)::numeric AS revenue
        FROM sales_order_items soi
        JOIN sales_orders so ON so.id = soi.order_id
-       JOIN products p ON p.id = soi.product_id
+       JOIN products p ON p.id = soi.product_id AND p.company_id = so.company_id
        WHERE ${prodConds.join(' AND ')}
        GROUP BY p.id, p.name, p.sku
        ORDER BY revenue DESC
@@ -771,7 +768,8 @@ class Report {
   /* ============================================================
    * Purchases Report
    * ============================================================ */
-  static async purchasesReport(companyId, { date_from, date_to, group_by = 'day' }) {
+  static async purchasesReport(companyId, { date_from, date_to, group_by = 'day' } = {}, client = null) {
+    const db = client || pool;
     const params = [companyId];
     const conds = [`i.company_id = $1`, `i.invoice_type = 'purchase'`, `i.status <> 'cancelled'`];
 
@@ -782,7 +780,7 @@ class Report {
                      : group_by === 'year' ? `DATE_TRUNC('year', i.invoice_date)`
                      : `i.invoice_date`;
 
-    const byDate = await pool.query(
+    const byDate = await db.query(
       `SELECT ${groupExpr} AS period,
               COUNT(*)::int AS invoices_count,
               COALESCE(SUM(i.total), 0)::numeric AS total_purchases,
@@ -794,11 +792,11 @@ class Report {
       params
     );
 
-    const bySupplier = await pool.query(
+    const bySupplier = await db.query(
       `SELECT s.id, s.name, COUNT(i.id)::int AS invoices_count,
               COALESCE(SUM(i.total), 0)::numeric AS total
        FROM invoices i
-       JOIN suppliers s ON s.id = i.supplier_id
+       JOIN suppliers s ON s.id = i.supplier_id AND s.company_id = i.company_id
        WHERE ${conds.join(' AND ')}
        GROUP BY s.id, s.name
        ORDER BY total DESC
@@ -830,7 +828,8 @@ class Report {
   /* ============================================================
    * Inventory Report
    * ============================================================ */
-  static async inventoryReport(companyId, { warehouse_id } = {}) {
+  static async inventoryReport(companyId, { warehouse_id } = {}, client = null) {
+    const db = client || pool;
     const params = [companyId];
     let whCond = '';
     if (warehouse_id) {
@@ -838,7 +837,7 @@ class Report {
       whCond = `AND b.warehouse_id = $${params.length}`;
     }
 
-    const r = await pool.query(
+    const r = await db.query(
       `SELECT p.id, p.sku, p.name, p.unit, p.min_stock_level,
               w.id AS warehouse_id, w.name AS warehouse_name,
               COALESCE(SUM(b.quantity), 0)::numeric AS total_quantity,
@@ -846,15 +845,15 @@ class Report {
               COUNT(DISTINCT b.id)::int AS batches_count,
               MIN(b.expiry_date) AS nearest_expiry
        FROM products p
-       LEFT JOIN product_batches b ON b.product_id = p.id AND b.quantity > 0 ${whCond}
-       LEFT JOIN warehouses w ON w.id = b.warehouse_id
+       LEFT JOIN product_batches b ON b.product_id = p.id AND b.company_id = p.company_id AND b.quantity > 0 ${whCond}
+       LEFT JOIN warehouses w ON w.id = b.warehouse_id AND w.company_id = p.company_id
        WHERE p.company_id = $1 AND p.is_active = TRUE
        GROUP BY p.id, w.id
        ORDER BY p.name`,
       params
     );
 
-    const summary = await pool.query(
+    const summary = await db.query(
       `SELECT COUNT(*)::int AS products_count,
               COALESCE(SUM(quantity * COALESCE(cost_price_base, cost_price)), 0)::numeric AS total_value,
               COALESCE(SUM(quantity), 0)::numeric AS total_units
@@ -862,25 +861,25 @@ class Report {
       [companyId]
     );
 
-    const expiring = await pool.query(
+    const expiring = await db.query(
       `SELECT b.id, b.batch_number, b.expiry_date, b.quantity, b.cost_price,
               p.name AS product_name, p.sku,
               w.name AS warehouse_name,
               (b.expiry_date - CURRENT_DATE) AS days_left
        FROM product_batches b
-       JOIN products p ON p.id = b.product_id
-       JOIN warehouses w ON w.id = b.warehouse_id
+       JOIN products p ON p.id = b.product_id AND p.company_id = b.company_id
+       JOIN warehouses w ON w.id = b.warehouse_id AND w.company_id = b.company_id
        WHERE b.company_id = $1 AND b.quantity > 0
          AND b.expiry_date BETWEEN CURRENT_DATE AND CURRENT_DATE + INTERVAL '90 days'
        ORDER BY b.expiry_date ASC`,
       [companyId]
     );
 
-    const lowStock = await pool.query(
+    const lowStock = await db.query(
       `SELECT p.id, p.sku, p.name, p.min_stock_level,
               COALESCE(SUM(b.quantity), 0)::numeric AS current_quantity
        FROM products p
-       LEFT JOIN product_batches b ON b.product_id = p.id
+       LEFT JOIN product_batches b ON b.product_id = p.id AND b.company_id = p.company_id
        WHERE p.company_id = $1 AND p.is_active = TRUE AND p.min_stock_level > 0
        GROUP BY p.id
        HAVING COALESCE(SUM(b.quantity), 0) < p.min_stock_level
@@ -899,23 +898,25 @@ class Report {
   /* ============================================================
    * Top Products
    * ============================================================ */
-  static async topProducts(companyId, { date_from, date_to, limit = 10 } = {}) {
+  static async topProducts(companyId, { date_from, date_to, limit = 10 } = {}, client = null) {
+    const db = client || pool;
+    const safeLimit = Math.min(Math.max(Number(limit) || 10, 1), 100);
     const params = [companyId];
     const conds = [`so.company_id = $1`, `so.status IN ('confirmed', 'invoiced')`];
 
     if (date_from) { params.push(date_from); conds.push(`so.order_date >= $${params.length}`); }
     if (date_to)   { params.push(date_to);   conds.push(`so.order_date <= $${params.length}`); }
 
-    params.push(limit);
+    params.push(safeLimit);
 
-    const r = await pool.query(
+    const r = await db.query(
       `SELECT p.id, p.sku, p.name,
               SUM(soi.quantity)::numeric AS quantity_sold,
               SUM(soi.line_total)::numeric AS revenue,
               AVG(soi.unit_price)::numeric AS avg_price
        FROM sales_order_items soi
        JOIN sales_orders so ON so.id = soi.order_id
-       JOIN products p ON p.id = soi.product_id
+       JOIN products p ON p.id = soi.product_id AND p.company_id = so.company_id
        WHERE ${conds.join(' AND ')}
        GROUP BY p.id, p.sku, p.name
        ORDER BY revenue DESC
@@ -929,8 +930,8 @@ class Report {
   /* ============================================================
    * Tax Summary — parameterized
    * ============================================================ */
-  static async taxSummary(companyId, { date_from, date_to }) {
-    // ضريبة المخرجات (من invoice_items + invoices)
+  static async taxSummary(companyId, { date_from, date_to } = {}, client = null) {
+    const db = client || pool;
     const outParams = [companyId];
     const outConds = [
       `i.company_id = $1`,
@@ -940,7 +941,7 @@ class Report {
     if (date_from) { outParams.push(date_from); outConds.push(`i.invoice_date >= $${outParams.length}`); }
     if (date_to)   { outParams.push(date_to);   outConds.push(`i.invoice_date <= $${outParams.length}`); }
 
-    const output = await pool.query(
+    const output = await db.query(
       `SELECT COALESCE(SUM(ii.tax_amount), 0)::numeric AS total
        FROM invoice_items ii
        JOIN invoices i ON i.id = ii.invoice_id
@@ -948,7 +949,6 @@ class Report {
       outParams
     );
 
-    // ضريبة المدخلات
     const inParams = [companyId];
     const inConds = [
       `i.company_id = $1`,
@@ -958,7 +958,7 @@ class Report {
     if (date_from) { inParams.push(date_from); inConds.push(`i.invoice_date >= $${inParams.length}`); }
     if (date_to)   { inParams.push(date_to);   inConds.push(`i.invoice_date <= $${inParams.length}`); }
 
-    const input = await pool.query(
+    const input = await db.query(
       `SELECT COALESCE(SUM(ii.tax_amount), 0)::numeric AS total
        FROM invoice_items ii
        JOIN invoices i ON i.id = ii.invoice_id
@@ -980,14 +980,15 @@ class Report {
   /* ============================================================
    * Trial Balance — INNER JOIN
    * ============================================================ */
-  static async trialBalance(companyId, { date_from, date_to } = {}) {
+  static async trialBalance(companyId, { date_from, date_to } = {}, client = null) {
+    const db = client || pool;
     const params = [companyId];
     const conds = ['je.company_id = $1', `je.status = 'posted'`];
 
     if (date_from) { params.push(date_from); conds.push(`je.entry_date >= $${params.length}`); }
     if (date_to)   { params.push(date_to);   conds.push(`je.entry_date <= $${params.length}`); }
 
-    const r = await pool.query(
+    const r = await db.query(
       `SELECT a.id, a.code, a.name, a.account_type,
               COALESCE(SUM(jel.debit), 0)::numeric AS total_debit,
               COALESCE(SUM(jel.credit), 0)::numeric AS total_credit,

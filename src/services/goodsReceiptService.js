@@ -1,302 +1,346 @@
-// services/fiscalPeriodService.js
+// services/goodsReceiptService.js
 const { pool } = require('../config/pool');
 const ApiError = require('../errors/ApiError');
-const FiscalYear = require('../models/FiscalYear');
+const GoodsReceipt = require('../models/goodsReceipt');
+const JournalEntry = require('../models/JournalEntry'); // أو ../models/JournalEntry حسب مسار مشروعك
+const {
+  round2,
+  assertBalanced,
+  requireActiveAccountsByRole,
+  verifyJournalEntry,
+  buildGoodsReceiptLines,
+} = require('./journalHelper');
 
-const MONTH_NAMES_AR = [
-  'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
-  'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر',
-];
-
-function buildMonthlyPeriods(startDateStr, endDateStr) {
-  const start = new Date(`${startDateStr}T00:00:00Z`);
-  const end = new Date(`${endDateStr}T00:00:00Z`);
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) {
-    throw new ApiError(400, 'نطاق التواريخ غير صالح');
+async function setAuditContext(client, companyId, userId) {
+  await client.query(`SELECT set_config('app.company_id', $1, true)`, [String(companyId)]);
+  if (userId) {
+    await client.query(`SELECT set_config('app.user_id', $1, true)`, [String(userId)]);
   }
+}
 
-  const periods = [];
-  let cursor = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), 1));
-  let periodNo = 1;
+async function assertPeriodOpen(client, companyId, entryDate) {
+  if (!entryDate) return;
 
-  while (cursor <= end) {
-    const y = cursor.getUTCFullYear();
-    const m = cursor.getUTCMonth();
+  const res = await client.query(
+    `SELECT name, status
+     FROM accounting_periods
+     WHERE company_id = $1
+       AND $2::date BETWEEN start_date AND end_date
+     LIMIT 1`,
+    [companyId, entryDate]
+  );
 
-    const monthStart = new Date(Date.UTC(y, m, 1));
-    const monthEnd = new Date(Date.UTC(y, m + 1, 0));
-
-    const pStart = monthStart < start ? start : monthStart;
-    const pEnd = monthEnd > end ? end : monthEnd;
-
-    periods.push({
-      period_no: periodNo++,
-      name: `${MONTH_NAMES_AR[m]} ${y}`,
-      start_date: pStart.toISOString().slice(0, 10),
-      end_date: pEnd.toISOString().slice(0, 10),
-    });
-
-    cursor = new Date(Date.UTC(y, m + 1, 1));
+  const period = res.rows[0];
+  if (period && ['locked', 'closed'].includes(period.status)) {
+    throw new ApiError(
+      400,
+      `الفترة المحاسبية "${period.name}" ${period.status === 'locked' ? 'مقفلة' : 'مغلقة'} — لا يمكن ترحيل قيود فيها`
+    );
   }
-
-  return periods;
 }
 
-async function listYears(companyId) {
-  return FiscalYear.listYears(companyId);
+function reverseJournalLines(lines, prefix = 'عكس') {
+  return (lines || []).map((l) => ({
+    account_id: l.account_id,
+    cost_center_id: l.cost_center_id || null,
+    debit: round2(Math.max(0, Number(l.credit) || 0)),
+    credit: round2(Math.max(0, Number(l.debit) || 0)),
+    description: `${prefix}: ${l.description || ''}`.trim(),
+  }));
 }
 
-async function getYearById(companyId, id) {
-  const year = await FiscalYear.findYearById(companyId, id);
-  if (!year) throw new ApiError(404, 'السنة المالية غير موجودة');
-  return year;
-}
+// ═══════════════════════════════════════════════════════════════
+// 1) الاستعلام والقراءة (تفويض مباشر إلى الموديل)
+// ═══════════════════════════════════════════════════════════════
 
-async function createYear(companyId, userId, { code, name, start_date, end_date, auto_generate_periods = true, periods }) {
+const listReceipts = async (companyId, filters = {}) => {
+  return GoodsReceipt.list(companyId, filters);
+};
+
+const getReceiptById = async (companyId, receiptId) => {
   const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    await client.query(
-      `SELECT set_config('app.company_id', $1, true), set_config('app.user_id', $2, true)`,
-      [String(companyId), userId ? String(userId) : '']
-    );
-
-    if (new Date(end_date) < new Date(start_date)) {
-      throw new ApiError(400, 'تاريخ النهاية يجب أن يكون أكبر من أو يساوي تاريخ البداية');
+    await setAuditContext(client, companyId, null);
+    const receipt = await GoodsReceipt.getById(client, companyId, receiptId);
+    if (!receipt) {
+      throw new ApiError(404, 'إذن الاستلام غير موجود');
     }
-
-    // منع تداخل السنوات المالية
-    const overlap = await client.query(
-      `SELECT code, name FROM fiscal_years
-       WHERE company_id = $1
-         AND daterange(start_date, end_date, '[]') && daterange($2::date, $3::date, '[]')
-       LIMIT 1`,
-      [companyId, start_date, end_date]
-    );
-    if (overlap.rowCount) {
-      throw new ApiError(400, `تتداخل التواريخ مع السنة المالية (${overlap.rows[0].name})`);
-    }
-
-    const { rows } = await client.query(
-      `INSERT INTO fiscal_years (company_id, code, name, start_date, end_date, status)
-       VALUES ($1, $2, $3, $4, $5, 'open')
-       RETURNING *`,
-      [companyId, code.trim(), name.trim(), start_date, end_date]
-    );
-    const fy = rows[0];
-
-    let targetPeriods = [];
-    if (Array.isArray(periods) && periods.length > 0) {
-      targetPeriods = periods;
-    } else if (auto_generate_periods) {
-      targetPeriods = buildMonthlyPeriods(start_date, end_date);
-    }
-
-    for (const p of targetPeriods) {
-      await client.query(
-        `INSERT INTO accounting_periods (company_id, fiscal_year_id, period_no, name, start_date, end_date, status)
-         VALUES ($1, $2, $3, $4, $5, $6, 'open')`,
-        [companyId, fy.id, p.period_no, p.name, p.start_date, p.end_date]
-      );
-    }
-
-    const full = await FiscalYear.findYearById(companyId, fy.id, client);
-    await client.query('COMMIT');
-    return full;
-  } catch (err) {
-    await client.query('ROLLBACK');
-    if (err.code === '23505') {
-      throw new ApiError(409, 'كود السنة المالية موجود مسبقاً');
-    }
-    if (err.code === '23P01') {
-      throw new ApiError(400, 'توجد فترة محاسبية متداخلة مع هذه التواريخ');
-    }
-    throw err;
+    return receipt;
   } finally {
     client.release();
   }
-}
+};
 
-async function generatePeriods(companyId, fiscalYearId) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
+// ═══════════════════════════════════════════════════════════════
+// 2) إنشاء وتأكيد وإلغاء إذن الاستلام (متوافق مع الموديل)
+// ═══════════════════════════════════════════════════════════════
 
-    const fy = await FiscalYear.findYearById(companyId, fiscalYearId, client);
-    if (!fy) throw new ApiError(404, 'السنة المالية غير موجودة');
-    if (fy.periods.length > 0) {
-      throw new ApiError(400, 'الفترات المحاسبية مولّدة مسبقاً لهذه السنة');
-    }
+const createReceipt = async (companyId, userId, payload) => {
+  return GoodsReceipt.create(companyId, userId, payload);
+};
 
-    const periods = buildMonthlyPeriods(
-      fy.start_date.toISOString ? fy.start_date.toISOString().slice(0, 10) : String(fy.start_date).slice(0, 10),
-      fy.end_date.toISOString ? fy.end_date.toISOString().slice(0, 10) : String(fy.end_date).slice(0, 10)
-    );
+const confirmReceipt = async (companyId, userId, receiptId) => {
+  return GoodsReceipt.confirm(companyId, userId, receiptId);
+};
 
-    for (const p of periods) {
-      await client.query(
-        `INSERT INTO accounting_periods (company_id, fiscal_year_id, period_no, name, start_date, end_date, status)
-         VALUES ($1, $2, $3, $4, $5, $6, 'open')`,
-        [companyId, fy.id, p.period_no, p.name, p.start_date, p.end_date]
-      );
-    }
+const cancelReceipt = async (companyId, userId, receiptId, reason = null) => {
+  return GoodsReceipt.cancel(companyId, userId, receiptId, reason);
+};
 
-    const full = await FiscalYear.findYearById(companyId, fiscalYearId, client);
-    await client.query('COMMIT');
-    return full;
-  } catch (err) {
-    await client.query('ROLLBACK');
-    if (err.code === '23P01') {
-      throw new ApiError(400, 'تداخل في تواريخ الفترات المحاسبية');
-    }
-    throw err;
-  } finally {
-    client.release();
-  }
-}
+// ═══════════════════════════════════════════════════════════════
+// 3) إرجاع بضاعة مقابل إذن استلام مؤكد (قيد عكسي بقيم موجبة)
+// ═══════════════════════════════════════════════════════════════
 
-async function updatePeriodStatus(companyId, userId, periodId, status) {
-  if (!['open', 'locked', 'closed'].includes(status)) {
-    throw new ApiError(400, 'حالة الفترة غير صالحة');
+const returnGoods = async (companyId, userId, receiptId, payload = {}) => {
+  const { items, return_date, reason = null } = payload;
+
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new ApiError(400, 'يجب توفير بنود الإرجاع');
   }
 
   const client = await pool.connect();
+  let transactionStarted = false;
   try {
     await client.query('BEGIN');
-    const period = await FiscalYear.findPeriodById(companyId, periodId, client);
-    if (!period) throw new ApiError(404, 'الفترة المحاسبية غير موجودة');
+    transactionStarted = true;
+    await setAuditContext(client, companyId, userId);
 
-    if (period.fiscal_year_status === 'closed' && status === 'open') {
-      throw new ApiError(400, 'لا يمكن إعادة فتح فترة ضمن سنة مالية مغلقة');
+    const receipt = await GoodsReceipt.getById(client, companyId, receiptId);
+    if (!receipt) throw new ApiError(404, 'إذن الاستلام غير موجود');
+    if (receipt.status !== 'confirmed') {
+      throw new ApiError(400, 'يمكن إرجاع البضاعة من إذن استلام مؤكد فقط');
     }
 
-    // التحقق من عدم وجود قيود مسودة غير مرحلة عند الإغلاق النهائي
-    if (status === 'closed') {
-      const drafts = await client.query(
-        `SELECT COUNT(*)::int AS cnt
-         FROM journal_entries
-         WHERE company_id = $1
-           AND status = 'draft'
-           AND entry_date BETWEEN $2 AND $3`,
-        [companyId, period.start_date, period.end_date]
-      );
-      if (drafts.rows[0].cnt > 0) {
-        throw new ApiError(
-          400,
-          `يوجد ${drafts.rows[0].cnt} قيد/قيود مسودة غير مرحلة ضمن هذه الفترة. يرجى ترحيلها أو حذفها قبل الإغلاق.`
+    const returnDate = return_date || new Date().toISOString().slice(0, 10);
+    await assertPeriodOpen(client, companyId, returnDate);
+
+    // فهرسة الكميات المستلمة للتحقق من عدم تجاوزها
+    const receiptQtyByProduct = new Map();
+    for (const item of receipt.items || []) {
+      const prev = receiptQtyByProduct.get(item.product_id) || 0;
+      receiptQtyByProduct.set(item.product_id, prev + Number(item.quantity));
+    }
+
+    let subtotal = 0;
+    let taxTotal = 0;
+    const normalizedItems = [];
+
+    for (const item of items) {
+      const qty = Number(item.quantity);
+      const unitPrice = Number(item.unit_price);
+      const taxRate = Number(item.tax_rate || 0);
+
+      if (!item.product_id || !Number.isFinite(qty) || qty <= 0) {
+        throw new ApiError(400, 'بند الإرجاع غير صالح');
+      }
+
+      const maxQty = receiptQtyByProduct.get(item.product_id);
+      if (maxQty === undefined) {
+        throw new ApiError(400, `المنتج ${item.product_id} غير موجود في إذن الاستلام`);
+      }
+      if (qty > maxQty) {
+        throw new ApiError(400, `كمية الإرجاع للمنتج ${item.product_id} تتجاوز الكمية المستلمة`);
+      }
+
+      const lineNet = round2(qty * unitPrice);
+      const lineTax = round2((lineNet * taxRate) / 100);
+      subtotal = round2(subtotal + lineNet);
+      taxTotal = round2(taxTotal + lineTax);
+
+      normalizedItems.push({
+        product_id: item.product_id,
+        batch_id: item.batch_id || null,
+        quantity: GoodsReceipt.round3(qty),
+        unit_price: unitPrice,
+        line_net: lineNet,
+        line_tax: lineTax,
+      });
+    }
+
+    const total = round2(subtotal + taxTotal);
+
+    // خصم الكميات من الدفعات وتسجيل حركات الإرجاع
+    for (const item of normalizedItems) {
+      if (item.batch_id) {
+        const deduct = await client.query(
+          `UPDATE product_batches
+           SET quantity = quantity - $1
+           WHERE id = $2 AND company_id = $3 AND quantity >= $1
+           RETURNING id`,
+          [item.quantity, item.batch_id, companyId]
         );
+        if (!deduct.rowCount) {
+          throw new ApiError(400, 'لا توجد كمية كافية في الدفعة لإتمام الإرجاع');
+        }
+      }
+
+      await client.query(
+        `INSERT INTO stock_movements (
+          company_id, warehouse_id, batch_id, movement_type, quantity, unit_cost,
+          reference_type, reference_id, created_by
+        ) VALUES ($1, $2, $3, 'goods_return', $4, $5, 'goods_receipt_return', $6, $7)`,
+        [companyId, receipt.warehouse_id, item.batch_id, -item.quantity, item.unit_price, receiptId, userId]
+      );
+    }
+
+    // قيد محاسبي عكسي بقيم موجبة صريحة
+    let journalEntry = null;
+    if (total > 0) {
+      const requiredRoles = ['INVENTORY', 'VAT_INPUT'];
+      requiredRoles.push(receipt.payment_type === 'cash' ? 'CASH_MAIN' : 'ACCOUNTS_PAYABLE');
+
+      const accounts = await requireActiveAccountsByRole(
+        client,
+        companyId,
+        requiredRoles,
+        'في إرجاع البضاعة'
+      );
+
+      const baseLines = buildGoodsReceiptLines({
+        accounts: {
+          INVENTORY: accounts.INVENTORY,
+          VAT_INPUT: accounts.VAT_INPUT,
+          CASH_MAIN: accounts.CASH_MAIN,
+          ACCOUNTS_PAYABLE: accounts.ACCOUNTS_PAYABLE,
+        },
+        subtotal,
+        taxTotal,
+        total,
+        paymentType: receipt.payment_type,
+        reference: receipt.receipt_number,
+      });
+
+      const lines = reverseJournalLines(baseLines, 'عكس إرجاع');
+      assertBalanced(lines, 'في إرجاع البضاعة');
+
+      journalEntry = await JournalEntry.create(client, companyId, {
+        entry_date: returnDate,
+        description: `إرجاع بضاعة على إذن ${receipt.receipt_number}${reason ? ` - ${reason}` : ''}`,
+        source_type: 'goods_receipt_return',
+        source_id: receiptId,
+        created_by: userId,
+        lines,
+      });
+
+      await verifyJournalEntry(client, journalEntry.id, 'في إرجاع البضاعة');
+      await JournalEntry.post(client, companyId, journalEntry.id, userId);
+    }
+
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    return {
+      receipt_id: receiptId,
+      receipt_number: receipt.receipt_number,
+      return_date: returnDate,
+      subtotal,
+      tax_total: taxTotal,
+      total,
+      journal_entry_id: journalEntry ? journalEntry.id : null,
+      items: normalizedItems,
+    };
+  } catch (err) {
+    if (transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (e) {
+        console.error('[goodsReceiptService.returnGoods] ROLLBACK failed:', e.message);
       }
     }
-
-    const { rows } = await client.query(
-      `UPDATE accounting_periods
-       SET status = $1,
-           closed_by = CASE WHEN $1 IN ('locked', 'closed') THEN $2 ELSE NULL END,
-           closed_at = CASE WHEN $1 IN ('locked', 'closed') THEN NOW() ELSE NULL END
-       WHERE id = $3 AND company_id = $4
-       RETURNING *`,
-      [status, userId, periodId, companyId]
-    );
-
-    await client.query('COMMIT');
-    return rows[0];
-  } catch (err) {
-    await client.query('ROLLBACK');
     throw err;
   } finally {
     client.release();
   }
-}
+};
+// ═══════════════════════════════════════════════════════════════
+// 4) تعديل إذن الاستلام
+// ═══════════════════════════════════════════════════════════════
 
-async function closeYear(companyId, userId, id) {
+/**
+ * تعديل إذن استلام (إلغاء القديم + إنشاء جديد + تأكيد)
+ * 
+ * المنطق:
+ *   1. إلغاء الإذن القديم (يعكس القيود والحركات)
+ *   2. إنشاء إذن جديد بالبيانات المحدّثة
+ *   3. تأكيد الإذن الجديد
+ */
+const updateReceipt = async (companyId, userId, receiptId, payload) => {
+  const {
+    items,
+    notes,
+    receipt_date,
+    supplier_id,
+    warehouse_id,
+    payment_type,
+  } = payload;
+
   const client = await pool.connect();
+  let transactionStarted = false;
   try {
     await client.query('BEGIN');
-    await client.query(
-      `SELECT set_config('app.company_id', $1, true), set_config('app.user_id', $2, true)`,
-      [String(companyId), userId ? String(userId) : '']
-    );
+    transactionStarted = true;
 
-    const fy = await FiscalYear.findYearById(companyId, id, client);
-    if (!fy) throw new ApiError(404, 'السنة المالية غير موجودة');
-    if (fy.status === 'closed') throw new ApiError(400, 'السنة المالية مغلقة مسبقاً');
-
-    const drafts = await client.query(
-      `SELECT COUNT(*)::int AS cnt FROM journal_entries
-       WHERE company_id = $1 AND status = 'draft' AND entry_date BETWEEN $2 AND $3`,
-      [companyId, fy.start_date, fy.end_date]
-    );
-    if (drafts.rows[0].cnt > 0) {
-      throw new ApiError(
-        400,
-        `لا يمكن إغلاق السنة المالية لوجود ${drafts.rows[0].cnt} قيد/قيود مسودة غير مرحلة`
-      );
+    // 1. جلب الإذن الأصلي
+    const original = await GoodsReceipt.getById(client, companyId, receiptId);
+    if (!original) {
+      throw new ApiError(404, 'إذن الاستلام غير موجود');
+    }
+    if (original.status === 'cancelled') {
+      throw new ApiError(400, 'لا يمكن تعديل إذن ملغى');
     }
 
-    await client.query(
-      `UPDATE accounting_periods
-       SET status = 'closed',
-           closed_by = COALESCE(closed_by, $1),
-           closed_at = COALESCE(closed_at, NOW())
-       WHERE fiscal_year_id = $2 AND company_id = $3 AND status <> 'closed'`,
-      [userId, id, companyId]
-    );
+    // 2. إذا كان الإذن مؤكّداً، نلغيه أولاً (يعكس القيود والحركات)
+    if (original.status === 'confirmed') {
+      await GoodsReceipt.cancel(companyId, userId, receiptId, 'تعديل الإذن');
+    }
 
-    await client.query(
-      `UPDATE fiscal_years
-       SET status = 'closed', closed_by = $1, closed_at = NOW()
-       WHERE id = $2 AND company_id = $3`,
-      [userId, id, companyId]
-    );
+    // 3. بناء البيانات المحدّثة
+    const updatedData = {
+      receipt_date: receipt_date || original.receipt_date,
+      supplier_id: supplier_id || original.supplier_id,
+      purchase_order_id: original.purchase_order_id,
+      warehouse_id: warehouse_id || original.warehouse_id,
+      currency_id: original.currency_id,
+      exchange_rate: original.exchange_rate,
+      payment_type: payment_type || original.payment_type,
+      notes: notes !== undefined ? notes : original.notes,
+      items: items || original.items.map((item) => ({
+        product_id: item.product_id,
+        quantity: Number(item.quantity),
+        unit_price: Number(item.unit_price),
+        tax_rate: Number(item.tax_rate || 0),
+        discount_rate: Number(item.discount_rate || 0),
+        batch_number: item.batch_number || null,
+        expiry_date: item.expiry_date || null,
+        notes: item.notes || null,
+      })),
+    };
 
-    const full = await FiscalYear.findYearById(companyId, id, client);
+    // 4. إنشاء إذن جديد
+    const newReceipt = await GoodsReceipt.create(companyId, userId, updatedData);
+
+    // 5. تأكيد الإذن الجديد
+    const confirmed = await GoodsReceipt.confirm(companyId, userId, newReceipt.id);
+
     await client.query('COMMIT');
-    return full;
+    transactionStarted = false;
+    return confirmed;
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (transactionStarted) {
+      try { await client.query('ROLLBACK'); }
+      catch (e) { console.error('[goodsReceiptService.updateReceipt] ROLLBACK failed:', e.message); }
+    }
     throw err;
   } finally {
     client.release();
   }
-}
-
-async function reopenYear(companyId, userId, id) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query(
-      `SELECT set_config('app.company_id', $1, true), set_config('app.user_id', $2, true)`,
-      [String(companyId), userId ? String(userId) : '']
-    );
-
-    const fy = await FiscalYear.findYearById(companyId, id, client);
-    if (!fy) throw new ApiError(404, 'السنة المالية غير موجودة');
-    if (fy.status === 'open') throw new ApiError(400, 'السنة المالية مفتوحة بالفعل');
-
-    await client.query(
-      `UPDATE fiscal_years
-       SET status = 'open', closed_by = NULL, closed_at = NULL
-       WHERE id = $1 AND company_id = $2`,
-      [id, companyId]
-    );
-
-    const full = await FiscalYear.findYearById(companyId, id, client);
-    await client.query('COMMIT');
-    return full;
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
-  }
-}
-
+};
 module.exports = {
-  listYears,
-  getYearById,
-  createYear,
-  generatePeriods,
-  updatePeriodStatus,
-  closeYear,
-  reopenYear,
+  listReceipts,
+  getReceiptById,
+  createReceipt,
+  updateReceipt,
+  confirmReceipt,
+  cancelReceipt,
+  returnGoods,
 };

@@ -6,9 +6,10 @@ const JournalEntry = require('../models/JournalEntry');
 const {
   round2,
   assertBalanced,
-  requireActiveAccounts,
+  requireActiveAccountsByRole, // ← محدّث (بدلاً من requireActiveAccounts)
   verifyJournalEntry,
 } = require('./journalHelper');
+const { setTenantContext, todayDb } = require('./treasury/treasuryHelper');
 
 // ═══════════════════════════════════════════════════════════════
 // Helpers
@@ -22,12 +23,7 @@ const addDays = (isoDate, days) => {
 
 async function findExistingInvoice(client, companyId, referenceType, referenceId) {
   const r = await client.query(
-    `SELECT id FROM invoices
-     WHERE company_id = $1
-       AND reference_type = $2
-       AND reference_id = $3
-       AND status <> 'cancelled'
-     LIMIT 1`,
+    `SELECT id FROM invoices WHERE company_id = $1 AND reference_type = $2 AND reference_id = $3 AND status <> 'cancelled' LIMIT 1`,
     [companyId, referenceType, referenceId]
   );
   return r.rows[0] || null;
@@ -43,6 +39,7 @@ const createFromOrder = async (companyId, userId, orderId, { due_date } = {}) =>
   try {
     await client.query('BEGIN');
     transactionStarted = true;
+    await setTenantContext(client, companyId, userId);
 
     // 1) قفل الأمر
     const orderRes = await client.query(
@@ -61,11 +58,14 @@ const createFromOrder = async (companyId, userId, orderId, { due_date } = {}) =>
     // 2) فحص فاتورة سابقة
     const existing = await findExistingInvoice(client, companyId, 'sales_order', orderId);
     if (existing) {
-      throw new ApiError(409, 'Invoice already exists for this order');
+      throw new ApiError(409, 'Invoice already exists for this sales order');
     }
 
-    // 3) due_date
-    const finalDueDate = due_date || order.due_date || addDays(order.order_date, 30);
+    // 3) حساب due_date
+    const finalDueDate = due_date
+      || (order.order_date
+        ? addDays(order.order_date, 30)
+        : new Date().toISOString().slice(0, 10));
 
     // 4) إنشاء الفاتورة
     const invoice = await Invoice.create(client, companyId, {
@@ -99,8 +99,7 @@ const createFromOrder = async (companyId, userId, orderId, { due_date } = {}) =>
     return invoice;
   } catch (err) {
     if (transactionStarted) {
-      try { await client.query('ROLLBACK'); }
-      catch (e) { console.error('[invoice.createFromOrder] ROLLBACK failed:', e.message); }
+      try { await client.query('ROLLBACK'); } catch (e) { console.error('[invoice.createFromOrder] ROLLBACK failed:', e.message); }
     }
     throw err;
   } finally {
@@ -118,6 +117,7 @@ const createFromPurchaseOrder = async (companyId, userId, orderId, { due_date } 
   try {
     await client.query('BEGIN');
     transactionStarted = true;
+    await setTenantContext(client, companyId, userId);
 
     const orderRes = await client.query(
       `SELECT * FROM purchase_orders WHERE id = $1 AND company_id = $2 FOR UPDATE`,
@@ -134,10 +134,13 @@ const createFromPurchaseOrder = async (companyId, userId, orderId, { due_date } 
 
     const existing = await findExistingInvoice(client, companyId, 'purchase_order', orderId);
     if (existing) {
-      throw new ApiError(409, 'Invoice already exists for this order');
+      throw new ApiError(409, 'Invoice already exists for this purchase order');
     }
 
-    const finalDueDate = due_date || order.due_date || addDays(order.order_date, 30);
+    const finalDueDate = due_date
+      || (order.order_date
+        ? addDays(order.order_date, 30)
+        : new Date().toISOString().slice(0, 10));
 
     const invoice = await Invoice.create(client, companyId, {
       invoice_type: 'purchase',
@@ -169,8 +172,7 @@ const createFromPurchaseOrder = async (companyId, userId, orderId, { due_date } 
     return invoice;
   } catch (err) {
     if (transactionStarted) {
-      try { await client.query('ROLLBACK'); }
-      catch (e) { console.error('[invoice.createFromPurchaseOrder] ROLLBACK failed:', e.message); }
+      try { await client.query('ROLLBACK'); } catch (e) { console.error('[invoice.createFromPurchaseOrder] ROLLBACK failed:', e.message); }
     }
     throw err;
   } finally {
@@ -179,7 +181,7 @@ const createFromPurchaseOrder = async (companyId, userId, orderId, { due_date } 
 };
 
 // ═══════════════════════════════════════════════════════════════
-// 3) من Delivery Note — محصّن
+// 3) من مذكرة تسليم (Delivery Note) — محدّث
 // ═══════════════════════════════════════════════════════════════
 
 const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_date } = {}) => {
@@ -188,24 +190,20 @@ const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_d
   try {
     await client.query('BEGIN');
     transactionStarted = true;
+    await setTenantContext(client, companyId, userId);
 
-    // ─── 1) قفل المذكرة ───
+    // ─── 1) قفل مذكرة التسليم ───
     const dnRes = await client.query(
-      `SELECT * FROM delivery_notes
-       WHERE id = $1 AND company_id = $2
-       FOR UPDATE`,
+      `SELECT * FROM delivery_notes WHERE id = $1 AND company_id = $2 FOR UPDATE`,
       [deliveryNoteId, companyId]
     );
     const dn = dnRes.rows[0];
     if (!dn) throw new ApiError(404, 'Delivery note not found');
     if (dn.status === 'invoiced') {
-      throw new ApiError(400, 'Delivery note already converted to invoice');
+      throw new ApiError(400, 'Delivery note already invoiced');
     }
-    if (dn.status === 'cancelled') {
-      throw new ApiError(400, 'Cannot convert cancelled delivery note');
-    }
-    if (dn.status === 'draft') {
-      throw new ApiError(400, 'Delivery note must be dispatched or delivered first');
+    if (dn.status !== 'confirmed') {
+      throw new ApiError(400, 'Only confirmed delivery notes can be invoiced');
     }
 
     // ─── 2) فحص فاتورة سابقة ───
@@ -214,11 +212,9 @@ const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_d
       throw new ApiError(409, 'Invoice already exists for this delivery note');
     }
 
-    // ─── 3) جلب البنود ───
+    // ─── 3) بنود مذكرة التسليم ───
     const itemsRes = await client.query(
-      `SELECT dni.*
-       FROM delivery_note_items dni
-       JOIN delivery_notes dn ON dn.id = dni.delivery_note_id
+      `SELECT * FROM delivery_note_items dni
        WHERE dni.delivery_note_id = $1 AND dn.company_id = $2
        ORDER BY dni.sort_order ASC, dni.created_at ASC`,
       [deliveryNoteId, companyId]
@@ -238,30 +234,25 @@ const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_d
     // ─── 5) الإجماليات ───
     let subtotal = 0;
     let taxTotal = 0;
-
     for (const item of itemsRes.rows) {
-      const qty = Number(item.quantity);
-      const price = Number(item.unit_price || 0);
-      if (!Number.isFinite(qty) || qty <= 0) {
-        throw new ApiError(400, `Invalid quantity for product ${item.product_id}`);
-      }
-      if (!Number.isFinite(price) || price < 0) {
-        throw new ApiError(400, `Invalid unit_price for product ${item.product_id}`);
-      }
-      subtotal += qty * price;
+      subtotal += round2(Number(item.quantity) * Number(item.unit_price));
+      taxTotal += round2(Number(item.tax_amount) || 0);
     }
-
     subtotal = round2(subtotal);
     taxTotal = round2(taxTotal);
     const total = round2(subtotal + taxTotal);
-
     if (total <= 0) {
       throw new ApiError(400, 'Delivery note total must be > 0');
     }
 
-    // ─── 6) الحسابات (إجبارية) ───
-    const accounts = await requireActiveAccounts(
-      client, companyId, ['112', '411'], 'في فاتورة المذكرة'
+    // ─── 6) الحسابات (باستخدام roleKeys بدلاً من الأكواد الثابتة) ───
+    // قبل: const accounts = await requireActiveAccounts(client, companyId, ['112', '411'], 'في فاتورة المذكرة');
+    // بعد:
+    const accounts = await requireActiveAccountsByRole(
+      client,
+      companyId,
+      ['ACCOUNTS_RECEIVABLE', 'SALES_REVENUE'],
+      'في فاتورة المذكرة'
     );
 
     // ─── 7) due_date ───
@@ -271,20 +262,38 @@ const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_d
         : new Date().toISOString().slice(0, 10));
 
     // ─── 8) القيد المحاسبي ───
+    // قبل: account_id: accounts['112'] و accounts['411']
+    // بعد: accounts.ACCOUNTS_RECEIVABLE و accounts.SALES_REVENUE
     const journalLines = [
       {
-        account_id: accounts['112'],
+        account_id: accounts.ACCOUNTS_RECEIVABLE, // ← كان accounts['112']
         debit: total,
         credit: 0,
         description: `فاتورة مذكرة تسليم ${dn.delivery_number}`,
       },
       {
-        account_id: accounts['411'],
+        account_id: accounts.SALES_REVENUE, // ← كان accounts['411']
         debit: 0,
         credit: subtotal,
         description: `إيرادات فاتورة ${dn.delivery_number}`,
       },
     ];
+
+    // إضافة ضريبة المخرجات إن وجدت
+    if (taxTotal > 0.01) {
+      const vatAccounts = await requireActiveAccountsByRole(
+        client,
+        companyId,
+        ['VAT_OUTPUT'],
+        'في فاتورة المذكرة (ضريبة)'
+      );
+      journalLines.push({
+        account_id: vatAccounts.VAT_OUTPUT,
+        debit: 0,
+        credit: taxTotal,
+        description: `ضريبة فاتورة ${dn.delivery_number}`,
+      });
+    }
 
     assertBalanced(journalLines, 'في فاتورة المذكرة');
 
@@ -337,41 +346,40 @@ const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_d
 
       const ins = await client.query(
         `INSERT INTO invoice_items
-          (invoice_id, product_id, description, quantity, unit_price,
-           net_unit_price, discount_rate, discount_amount, tax_rate, tax_amount,
-           line_total, batch_id, sort_order, conversion_factor, cost_center_id)
-         VALUES ($1, $2, $3, $4, $5, $5, 0, 0, 0, 0, $6, $7, $8, 1, $9)
-         RETURNING id`,
+         (invoice_id, product_id, description, quantity, unit_price,
+          net_unit_price, discount_rate, discount_amount, tax_rate, tax_amount,
+          line_total, batch_id, sort_order, conversion_factor, cost_center_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
         [
           invoice.id,
           item.product_id,
           item.description,
           qty,
           price,
+          price,
+          Number(item.discount_rate) || 0,
+          Number(item.discount_amount) || 0,
+          Number(item.tax_rate) || 0,
+          Number(item.tax_amount) || 0,
           lineTotal,
-          item.batch_id,
+          item.batch_id || null,
           i,
+          Number(item.conversion_factor) || 1,
           costCenterId,
         ]
       );
-      if (!ins.rowCount) {
-        throw new ApiError(500, `فشل إنشاء بند الفاتورة #${i + 1}`);
-      }
     }
 
-    // ─── 12) ترحيل القيد ───
-    await JournalEntry.post(client, companyId, je.id, userId);
-
-    // ─── 13) تحديث حالة المذكرة (مع company_id + status + RETURNING) ───
+    // ─── 12) تحديث مذكرة التسليم ───
     const upd = await client.query(
       `UPDATE delivery_notes
        SET status = 'invoiced', invoice_id = $1
-       WHERE id = $2 AND company_id = $3 AND status IN ('dispatched', 'delivered')
+       WHERE id = $2 AND company_id = $3 AND status = 'confirmed'
        RETURNING id`,
       [invoice.id, deliveryNoteId, companyId]
     );
     if (!upd.rowCount) {
-      throw new ApiError(409, 'فشل تحديث المذكرة — قد تكون معدّلة من عملية أخرى');
+      throw new ApiError(409, 'فشل تحديث مذكرة التسليم — قد تكون معدّلة من عملية أخرى');
     }
 
     await client.query('COMMIT');
@@ -391,8 +399,7 @@ const createFromDeliveryNote = async (companyId, userId, deliveryNoteId, { due_d
     };
   } catch (err) {
     if (transactionStarted) {
-      try { await client.query('ROLLBACK'); }
-      catch (e) { console.error('[invoice.createFromDeliveryNote] ROLLBACK failed:', e.message); }
+      try { await client.query('ROLLBACK'); } catch (e) { console.error('[invoice.createFromDeliveryNote] ROLLBACK failed:', e.message); }
     }
     throw err;
   } finally {
@@ -410,6 +417,7 @@ const cancel = async (companyId, userId, id) => {
   try {
     await client.query('BEGIN');
     transactionStarted = true;
+    await setTenantContext(client, companyId, userId);
 
     // 1) قفل الفاتورة
     const invRes = await client.query(
@@ -430,13 +438,18 @@ const cancel = async (companyId, userId, id) => {
       throw new ApiError(400, 'Cannot cancel a partially-paid invoice — reverse payments first');
     }
 
-    // 3) التحقق من payments
-    const paymentsCheck = await client.query(
-      `SELECT COUNT(*)::int AS cnt FROM payments WHERE invoice_id = $1 AND company_id = $2 AND status <> 'cancelled'`,
-      [id, companyId]
-    );
-    if (paymentsCheck.rows[0].cnt > 0) {
-      throw new ApiError(400, `Invoice has ${paymentsCheck.rows[0].cnt} payment(s) — reverse them first`);
+    // 3) إلغاء طلب الاعتماد إن وُجد
+    if (inv.approval_request_id) {
+      await client.query(
+        `UPDATE approval_request_steps SET status = 'cancelled', is_active_step = FALSE
+         WHERE request_id = $1 AND status IN ('pending', 'waiting')`,
+        [inv.approval_request_id]
+      );
+      await client.query(
+        `UPDATE approval_requests SET status = 'cancelled', final_decision_by = $1, final_decision_at = NOW()
+         WHERE id = $2 AND status IN ('pending', 'returned_for_edit')`,
+        [userId, inv.approval_request_id]
+      );
     }
 
     // 4) قيد عكسي
@@ -456,8 +469,6 @@ const cancel = async (companyId, userId, id) => {
         description: `إلغاء: ${l.description || ''}`,
       }));
 
-      assertBalanced(reversedLines, 'في عكس قيد الفاتورة');
-
       const reverse = await JournalEntry.create(client, companyId, {
         entry_date: new Date().toISOString().slice(0, 10),
         description: `إلغاء فاتورة ${inv.invoice_number}`,
@@ -467,44 +478,50 @@ const cancel = async (companyId, userId, id) => {
         lines: reversedLines,
       });
 
-      await verifyJournalEntry(client, reverse.id, 'في عكس قيد الفاتورة');
-
+      await verifyJournalEntry(client, reverse.id, 'في إلغاء الفاتورة');
       await JournalEntry.post(client, companyId, reverse.id, userId);
     }
 
-    // 5) إلغاء الفاتورة
-    const cancelled = await Invoice.cancel(client, companyId, id);
-    if (!cancelled) {
-      throw new ApiError(400, 'Invoice cannot be cancelled');
-    }
+    // 5) تحديث الفاتورة
+    await client.query(
+      `UPDATE invoices SET status = 'cancelled', cancelled_by = $1, cancelled_at = NOW()
+       WHERE id = $2 AND company_id = $3`,
+      [userId, id, companyId]
+    );
 
-    // 6) إعادة حالة المرجع المرتبط (مع company_id + RETURNING)
+    // 6) إعادة تعيين المرجع إن وُجد
     if (inv.reference_type === 'sales_order' && inv.reference_id) {
-      await client.query(
-        `UPDATE sales_orders
-         SET status = 'confirmed'
-         WHERE id = $1 AND company_id = $2 AND status = 'invoiced'`,
-        [inv.reference_id, companyId]
-      );
-    } else if (inv.reference_type === 'purchase_order' && inv.reference_id) {
-      await client.query(
-        `UPDATE purchase_orders
-         SET status = 'confirmed'
-         WHERE id = $1 AND company_id = $2 AND status = 'invoiced'`,
-        [inv.reference_id, companyId]
-      );
-    } else if (inv.reference_type === 'delivery_note' && inv.reference_id) {
       const upd = await client.query(
-        `UPDATE delivery_notes
-         SET status = 'delivered', invoice_id = NULL
+        `UPDATE sales_orders
+         SET status = 'confirmed', invoice_id = NULL
          WHERE id = $1 AND company_id = $2 AND status = 'invoiced'
          RETURNING id`,
         [inv.reference_id, companyId]
       );
       if (!upd.rowCount) {
-        console.warn(
-          `[invoice.cancel] Failed to reset delivery_note ${inv.reference_id} — may have been modified`
-        );
+        console.warn(`[invoice.cancel] Failed to reset sales_order ${inv.reference_id} — may have been modified`);
+      }
+    } else if (inv.reference_type === 'purchase_order' && inv.reference_id) {
+      const upd = await client.query(
+        `UPDATE purchase_orders
+         SET status = 'confirmed', invoice_id = NULL
+         WHERE id = $1 AND company_id = $2 AND status = 'invoiced'
+         RETURNING id`,
+        [inv.reference_id, companyId]
+      );
+      if (!upd.rowCount) {
+        console.warn(`[invoice.cancel] Failed to reset purchase_order ${inv.reference_id} — may have been modified`);
+      }
+    } else if (inv.reference_type === 'delivery_note' && inv.reference_id) {
+      const upd = await client.query(
+        `UPDATE delivery_notes
+         SET status = 'confirmed', invoice_id = NULL
+         WHERE id = $1 AND company_id = $2 AND status = 'invoiced'
+         RETURNING id`,
+        [inv.reference_id, companyId]
+      );
+      if (!upd.rowCount) {
+        console.warn(`[invoice.cancel] Failed to reset delivery_note ${inv.reference_id} — may have been modified`);
       }
     } else if (inv.reference_type === 'service_contract' && inv.reference_id) {
       const upd = await client.query(
@@ -515,22 +532,18 @@ const cancel = async (companyId, userId, id) => {
         [inv.reference_id, companyId]
       );
       if (!upd.rowCount) {
-        console.warn(
-          `[invoice.cancel] Failed to reset contract_billing_schedule ${inv.reference_id} — may have been modified`
-        );
+        console.warn(`[invoice.cancel] Failed to reset billing_schedule ${inv.reference_id} — may have been modified`);
       }
     } else if (inv.reference_type === 'work_order' && inv.reference_id) {
       const upd = await client.query(
         `UPDATE work_orders
-         SET status = 'completed', invoice_id = NULL, revenue_journal_entry_id = NULL
+         SET status = 'in_progress', invoice_id = NULL, revenue_journal_entry_id = NULL
          WHERE id = $1 AND company_id = $2 AND status = 'invoiced'
          RETURNING id`,
         [inv.reference_id, companyId]
       );
       if (!upd.rowCount) {
-        console.warn(
-          `[invoice.cancel] Failed to reset work_order ${inv.reference_id} — may have been modified`
-        );
+        console.warn(`[invoice.cancel] Failed to reset work_order ${inv.reference_id} — may have been modified`);
       }
     }
 
@@ -539,14 +552,17 @@ const cancel = async (companyId, userId, id) => {
     return { id, status: 'cancelled' };
   } catch (err) {
     if (transactionStarted) {
-      try { await client.query('ROLLBACK'); }
-      catch (e) { console.error('[invoice.cancel] ROLLBACK failed:', e.message); }
+      try { await client.query('ROLLBACK'); } catch (e) { console.error('[invoice.cancel] ROLLBACK failed:', e.message); }
     }
     throw err;
   } finally {
     client.release();
   }
 };
+
+// ═══════════════════════════════════════════════════════════════
+// Exports
+// ═══════════════════════════════════════════════════════════════
 
 module.exports = {
   createFromOrder,

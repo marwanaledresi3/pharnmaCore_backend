@@ -156,6 +156,16 @@ const authorize = (...requiredPerms) => (req, res, next) => {
   next();
 };
 
+const requireOwner = (req, res, next) => {
+  const roles = Array.isArray(req.user?.roles) ? req.user.roles : [];
+  const isOwner = roles.some((role) => {
+    const name = typeof role === 'string' ? role : role?.name;
+    return typeof name === 'string' && name.toLowerCase() === 'owner';
+  });
+  if (!isOwner) return next(new ApiError(403, 'Owner privileges required'));
+  next();
+};
+
 // ═══════════════════════════════════════════════════════════════
 // USER TYPE
 // ═══════════════════════════════════════════════════════════════
@@ -222,6 +232,7 @@ module.exports = {
   authenticate,
   requireCompany,
   authorize,
+  requireOwner,
   requireInternal,
   requireExternal,
   requireEmployee,

@@ -3,6 +3,9 @@ const crypto = require('crypto');
 const { pool } = require('../../config/pool');
 const ApiError = require('../../errors/ApiError');
 const settingsService = require('../settingsService');
+const { resolveAccount } = require('../accountResolver');
+
+const warnedLegacyCalls = new Set();
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
@@ -16,6 +19,9 @@ function paginate(page = 1, limit = 20, max = 100) {
  * تهيئة سياق الشركة والمستخدم داخل المعاملة لتفعيل RLS و audit_trigger()
  */
 async function setTenantContext(client, companyId, userId = null) {
+  if (!companyId) {
+    throw new ApiError(400, 'companyId is required to set tenant context');
+  }
   await client.query(
     `SELECT set_config('app.company_id', $1, true),
             set_config('app.user_id', $2, true)`,
@@ -29,6 +35,7 @@ async function setTenantContext(client, companyId, userId = null) {
 async function withTenantTx(companyId, userId, fn) {
   const client = await pool.connect();
   let started = false;
+  let destroyClient = false;
   try {
     await client.query('BEGIN');
     started = true;
@@ -39,12 +46,16 @@ async function withTenantTx(companyId, userId, fn) {
     return result;
   } catch (err) {
     if (started) {
-      try { await client.query('ROLLBACK'); }
-      catch (e) { console.error('[treasuryHelper.withTenantTx] ROLLBACK failed:', e.message); }
+      try {
+        await client.query('ROLLBACK');
+      } catch (e) {
+        destroyClient = true;
+        console.error('[treasuryHelper.withTenantTx] ROLLBACK failed:', e.message);
+      }
     }
     throw err;
   } finally {
-    client.release();
+    client.release(destroyClient);
   }
 }
 
@@ -54,6 +65,7 @@ async function withTenantTx(companyId, userId, fn) {
 async function withTenantRead(companyId, fn) {
   const client = await pool.connect();
   let started = false;
+  let destroyClient = false;
   try {
     await client.query('BEGIN READ ONLY');
     started = true;
@@ -64,11 +76,16 @@ async function withTenantRead(companyId, fn) {
     return result;
   } catch (err) {
     if (started) {
-      try { await client.query('ROLLBACK'); } catch (_) {}
+      try {
+        await client.query('ROLLBACK');
+      } catch (e) {
+        destroyClient = true;
+        console.error('[treasuryHelper.withTenantRead] ROLLBACK failed:', e.message);
+      }
     }
     throw err;
   } finally {
-    client.release();
+    client.release(destroyClient);
   }
 }
 
@@ -94,15 +111,30 @@ async function nextDocumentNumber(client, companyId, seqName, settingKey, defaul
 }
 
 /**
- * جلب حساب محاسبي من الإعدادات أو عبر الكود مع إنشائه عبر fn_ensure_account إذا لزم
+ * @deprecated استخدم services/accountResolver (resolveAccount / resolveAccountsByRoles) مباشرة.
+ * جسر توافق مؤقت للملفات القديمة حتى يكتمل ترحيلها.
  */
 async function resolveOrEnsureAccount(client, companyId, {
+  roleKey = null,
   settingKey = null,
-  code,
-  name,
+  code = null,
+  name = null,
   accountType = 'asset',
   parentCode = null,
-}) {
+  allowEnsure = false,
+} = {}) {
+  const warnKey = `${roleKey || ''}|${settingKey || ''}|${code || ''}`;
+  if (process.env.NODE_ENV !== 'production' && !warnedLegacyCalls.has(warnKey)) {
+    warnedLegacyCalls.add(warnKey);
+    console.warn(
+      `[deprecated] resolveOrEnsureAccount called (${warnKey}); migrate to services/accountResolver`
+    );
+  }
+
+  if (roleKey) {
+    return resolveAccount(client, companyId, roleKey);
+  }
+
   if (settingKey) {
     const settingVal = await settingsService.get(companyId, settingKey, null, client);
     if (settingVal) {
@@ -115,25 +147,34 @@ async function resolveOrEnsureAccount(client, companyId, {
     }
   }
 
-  const existing = await client.query(
-    `SELECT id, is_active FROM chart_of_accounts
-     WHERE company_id = $1 AND code = $2
-     LIMIT 1`,
-    [companyId, code]
-  );
+  if (code) {
+    const existing = await client.query(
+      `SELECT id, is_active FROM chart_of_accounts
+       WHERE company_id = $1 AND code = $2
+       LIMIT 1`,
+      [companyId, code]
+    );
 
-  if (existing.rowCount) {
-    if (!existing.rows[0].is_active) {
-      throw new ApiError(400, `الحساب المحاسبي ${code} (${name}) غير نشط`);
+    if (existing.rowCount) {
+      if (!existing.rows[0].is_active) {
+        throw new ApiError(400, `الحساب المحاسبي ${code} (${name || code}) غير نشط`);
+      }
+      return existing.rows[0].id;
     }
-    return existing.rows[0].id;
   }
 
-  const ensured = await client.query(
-    `SELECT public.fn_ensure_account($1, $2, $3, $4, $5) AS id`,
-    [companyId, code, name, accountType, parentCode]
+  if (allowEnsure && code) {
+    const ensured = await client.query(
+      `SELECT public.fn_ensure_account($1, $2, $3, $4, $5) AS id`,
+      [companyId, code, name || code, accountType, parentCode]
+    );
+    return ensured.rows[0].id;
+  }
+
+  throw new ApiError(
+    400,
+    `تعذر حل الحساب المحاسبي (roleKey=${roleKey || '-'}, settingKey=${settingKey || '-'}, code=${code || '-'})`
   );
-  return ensured.rows[0].id;
 }
 
 async function todayDb(client) {

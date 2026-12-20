@@ -261,7 +261,7 @@ async function generateVoucher(opts = {}) {
     englishLabel: 'The Sum Of',
     value: amountInWords,
     y: lineY,
-    valueX: M + 130,
+    valueX: M + 150,
     valueWidth: 265,
   });
 
@@ -273,8 +273,8 @@ async function generateVoucher(opts = {}) {
     englishLabel: 'On Settlement Of',
     value: settlementOf,
     y: lineY,
-    valueX: M + 150,
-    valueWidth: 245,
+    valueX: M + 170,
+    valueWidth: 295,
   });
 
   // بيانات طريقة الدفع

@@ -4,6 +4,7 @@ const {
   round2,
   paginate,
 } = require('../services/treasury/treasuryHelper');
+const ApiError = require('../errors/ApiError');
 
 class BankTransaction {
   static async list(companyId, filters = {}) {
@@ -66,10 +67,11 @@ class BankTransaction {
            ca.name  AS counter_account_name,
            u.name   AS created_by_name
          FROM bank_account_transactions t
-         JOIN bank_accounts ba ON ba.id = t.bank_account_id
+         JOIN bank_accounts ba ON ba.id = t.bank_account_id AND ba.company_id = t.company_id
          JOIN currencies c ON c.id = t.currency_id
-         LEFT JOIN chart_of_accounts ca ON ca.id = t.counter_account_id
-         LEFT JOIN users u ON u.id = t.created_by
+         LEFT JOIN chart_of_accounts ca
+           ON ca.id = t.counter_account_id AND ca.company_id = t.company_id
+         LEFT JOIN users u ON u.id = t.created_by AND u.company_id = t.company_id
          WHERE ${where}
          ORDER BY t.transaction_date DESC, t.created_at DESC
          LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -102,9 +104,10 @@ class BankTransaction {
            ca.code  AS counter_account_code,
            ca.name  AS counter_account_name
          FROM bank_account_transactions t
-         JOIN bank_accounts ba ON ba.id = t.bank_account_id
+         JOIN bank_accounts ba ON ba.id = t.bank_account_id AND ba.company_id = t.company_id
          JOIN currencies c ON c.id = t.currency_id
-         LEFT JOIN chart_of_accounts ca ON ca.id = t.counter_account_id
+         LEFT JOIN chart_of_accounts ca
+           ON ca.id = t.counter_account_id AND ca.company_id = t.company_id
          WHERE t.id = $1 AND t.company_id = $2`,
         [id, companyId]
       );
@@ -115,6 +118,20 @@ class BankTransaction {
   }
 
   static async create(client, companyId, data) {
+    const amount = Number(data.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new ApiError(400, 'مبلغ الحركة البنكية يجب أن يكون أكبر من صفر');
+    }
+    const exchangeRate =
+      data.exchange_rate !== undefined && data.exchange_rate !== null
+        ? Number(data.exchange_rate)
+        : 1;
+    if (!Number.isFinite(exchangeRate) || exchangeRate <= 0) {
+      throw new ApiError(400, 'سعر الصرف غير صالح');
+    }
+
+    const status = data.status || 'draft';
+
     const r = await client.query(
       `INSERT INTO bank_account_transactions (
          company_id, bank_account_id, transaction_number, transaction_date, value_date,
@@ -133,9 +150,9 @@ class BankTransaction {
         data.value_date || data.transaction_date,
         data.transaction_type,
         data.direction,
-        round2(data.amount),
+        round2(amount),
         data.currency_id,
-        data.exchange_rate || 1,
+        exchangeRate,
         data.counter_account_id || null,
         data.source_type,
         data.source_id || null,
@@ -143,12 +160,12 @@ class BankTransaction {
         data.reference_number || null,
         data.journal_entry_id || null,
         data.reversal_of_id || null,
-        data.status || 'draft',
+        status,
         data.description || null,
         data.idempotency_key || null,
         data.created_by || null,
-        data.status === 'posted' ? (data.posted_by || data.created_by || null) : null,
-        data.status === 'posted' ? new Date() : null,
+        status === 'posted' ? (data.posted_by || data.created_by || null) : null,
+        status === 'posted' ? new Date() : null,
       ]
     );
     return r.rows[0];

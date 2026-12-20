@@ -264,10 +264,12 @@ class PurchaseOrder {
 
     const items = await pool.query(
       `SELECT poi.*, p.name AS product_name, p.sku,
-              u.code AS unit_code, u.name AS unit_name
+              u.code AS unit_code,
+              COALESCE(u.name, bu.name, p.unit, 'أساسية') AS unit_name
        FROM purchase_order_items poi
        JOIN products p ON p.id = poi.product_id
        LEFT JOIN units u ON u.id = poi.unit_id
+       LEFT JOIN units bu ON bu.id = p.base_unit_id
        WHERE poi.order_id = $1`,
       [id]
     );

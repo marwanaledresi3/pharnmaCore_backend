@@ -7,11 +7,11 @@ const { runStep, STEP_HANDLERS } = require('../services/companyBootstrapService'
 // ═══════════════════════════════════════════════════════════════════════════
 
 const CONFIG = {
-  poll_interval_ms: 2000,          // كل 2 ثانية اسحب مهمة
-  watchdog_interval_ms: 30000,     // كل 30 ثانية افحص المهام الميتة
-  stale_job_timeout_ms: 10 * 60 * 1000,  // 10 دقائق
+  poll_interval_ms: 2000,               // كل 2 ثانية اسحب مهمة
+  watchdog_interval_ms: 30000,          // كل 30 ثانية افحص المهام الميتة
+  stale_job_timeout_ms: 10 * 60 * 1000, // 10 دقائق
   worker_id: `worker-${process.pid}-${Date.now()}`,
-  backoff_seconds: [60, 300, 900, 1800, 3600],  // محاولة 1 → مباشرة، 2 → دقيقة، ...
+  backoff_seconds: [60, 300, 900, 1800, 3600],
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -24,7 +24,7 @@ let pollTimer = null;
 let watchdogTimer = null;
 
 // ═══════════════════════════════════════════════════════════════════════════
-// LOGGING — بسيط، يمكن استبداله بـ logger لاحقاً
+// LOGGING
 // ═══════════════════════════════════════════════════════════════════════════
 
 const log = (level, msg, meta = {}) => {
@@ -38,12 +38,6 @@ const log = (level, msg, meta = {}) => {
 // WATCHDOG — استرداد المهام الميتة
 // ═══════════════════════════════════════════════════════════════════════════
 
-/**
- * يفحص المهام في حالة processing التي تجاوزت stale_job_timeout_ms.
- * يعيدها إلى pending مع attempts++ و backoff.
- *
- * ⚠️ يجب أن يعمل حتى لو كان Worker آخر نشطاً — الـ locked_at هو الفاصل.
- */
 const runWatchdog = async () => {
   try {
     const res = await pool.query(
@@ -70,11 +64,6 @@ const runWatchdog = async () => {
     );
 
     if (res.rowCount > 0) {
-    //   log('warn', `watchdog recovered ${res.rowCount} stale jobs`, {
-    //     jobs: res.rows.map((r) => ({ id: r.id, company_id: r.company_id, attempts: r.attempts })),
-    //   });
-
-      // أيضاً استعد الخطوات المعلقة في هذه المهام
       const jobIds = res.rows.map((r) => r.id);
       await pool.query(
         `UPDATE company_provisioning_steps
@@ -86,7 +75,6 @@ const runWatchdog = async () => {
       );
     }
 
-    // مهام تجاوزت max_attempts → failed نهائي
     const failRes = await pool.query(
       `UPDATE company_provisioning_jobs
        SET status = 'failed',
@@ -125,10 +113,6 @@ const getBackoffInterval = (attempts) => {
 // PROCESS ONE JOB — يحاول تنفيذ خطوة واحدة
 // ═══════════════════════════════════════════════════════════════════════════
 
-/**
- * يسحب مهمة واحدة وينفذ خطوة واحدة منها.
- * @returns {Promise<boolean>} true إذا نُفّذت مهمة، false إذا لا توجد مهام
- */
 const processOneJob = async () => {
   const client = await pool.connect();
   let jobId = null;
@@ -167,7 +151,7 @@ const processOneJob = async () => {
       [job.id, CONFIG.worker_id]
     );
 
-    // 3) ابحث عن أول step بحالة pending أو failed (مع attempts < max_attempts)
+    // 3) ابحث عن أول step بحالة pending أو failed (مع attempts < 5)
     const stepRes = await client.query(
       `SELECT id, step_key, step_order, attempts
        FROM company_provisioning_steps
@@ -193,7 +177,6 @@ const processOneJob = async () => {
         [job.id]
       );
       await client.query('COMMIT');
-    //   log('info', `job completed`, { job_id: job.id, company_id: job.company_id });
       return true;
     }
 
@@ -210,9 +193,13 @@ const processOneJob = async () => {
       [step.id]
     );
 
+    const actorId = job.options?.createdBy || job.options?.userId || null;
+    if (actorId) {
+      await client.query(`SELECT set_config('app.user_id', $1, true)`, [actorId]);
+    }
+
     // 6) نفّذ الخطوة
-    // ملاحظة: runStep تأخذ client — نفس الـ transaction
-    const stepResult = await runStep(stepKey, client, job.company_id, job.options || {});
+    await runStep(stepKey, client, job.company_id, job.options || {});
 
     // 7) نجحت → step completed
     await client.query(
@@ -246,9 +233,7 @@ const processOneJob = async () => {
          WHERE id = $1`,
         [job.id]
       );
-    //   log('info', `job completed`, { job_id: job.id, company_id: job.company_id });
     } else {
-      // هناك خطوات متبقية — أعِد المهمة pending فوراً (بدون انتظار)
       await client.query(
         `UPDATE company_provisioning_jobs
          SET status = 'pending',
@@ -262,17 +247,19 @@ const processOneJob = async () => {
     }
 
     await client.query('COMMIT');
-    // log('info', `step completed`, {
-    //   job_id: job.id,
-    //   company_id: job.company_id,
-    //   step: stepKey,
-    //   result: stepResult,
-    // });
     return true;
 
   } catch (err) {
     // فشل — rollback
     try { await client.query('ROLLBACK'); } catch (_) {}
+
+    // اطبع الخطأ الحقيقي فوراً قبل أي استعلام تسجيل
+    log('error', 'job step execution error', {
+      job_id: jobId,
+      step: stepKey,
+      error: err.message,
+      code: err.code || null,
+    });
 
     // سجّل الفشل خارج transaction
     if (jobId) {
@@ -284,31 +271,40 @@ const processOneJob = async () => {
         const attempts = (attemptsRes.rows[0]?.attempts || 0) + 1;
         const maxAttempts = attemptsRes.rows[0]?.max_attempts || 5;
         const willFail = attempts >= maxAttempts;
+        const nextStatus = willFail ? 'failed' : 'pending';
         const backoff = getBackoffInterval(attempts);
 
+        // ✅ cast صريح للبارامتر $2 في الموضعين لمنع inconsistent types
         await pool.query(
           `UPDATE company_provisioning_jobs
-           SET status = $2,
+           SET status = $2::varchar(20),
                locked_at = NULL,
                locked_by = NULL,
                attempts = $3,
                last_error = $4,
-               next_retry_at = CASE WHEN $2 = 'pending' THEN NOW() + $5::interval ELSE next_retry_at END
+               next_retry_at = CASE
+                 WHEN $2::varchar(20) = 'pending' THEN NOW() + $5::interval
+                 ELSE next_retry_at
+               END
            WHERE id = $1`,
-          [jobId, willFail ? 'failed' : 'pending', attempts, err.message, backoff]
+          [jobId, nextStatus, attempts, err.message, backoff]
         );
 
+        // ✅ بعد ROLLBACK ترجع حالة الخطوة إلى pending وليس processing
         if (stepKey) {
           await pool.query(
             `UPDATE company_provisioning_steps
-             SET status = $2,
+             SET status = $2::varchar(20),
+                 attempts = attempts + 1,
                  last_error = $3
-             WHERE job_id = $1 AND step_key = $4 AND status = 'processing'`,
-            [jobId, willFail ? 'failed' : 'pending', err.message, stepKey]
+             WHERE job_id = $1
+               AND step_key = $4
+               AND status IN ('pending', 'processing', 'failed')`,
+            [jobId, nextStatus, err.message, stepKey]
           );
         }
 
-        log('error', `job step failed`, {
+        log('error', 'job step failed', {
           job_id: jobId,
           step: stepKey,
           attempts,
@@ -320,10 +316,12 @@ const processOneJob = async () => {
           job_id: jobId,
           error: logErr.message,
         });
+        return false;
       }
     }
 
-    return true;  // حاولنا، لكن فشلنا — لا نعيد المحاولة فوراً
+    // ✅ أوقف الدوران السريع عند الفشل وانتظر poll_interval_ms
+    return false;
   } finally {
     client.release();
   }
@@ -337,7 +335,6 @@ const pollLoop = async () => {
   if (isShuttingDown) return;
 
   try {
-    // نفّذ حتى لا يوجد مهام (batch)
     let processed = true;
     while (processed && !isShuttingDown) {
       processed = await processOneJob();
@@ -356,36 +353,23 @@ const pollLoop = async () => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 const start = () => {
-  if (isRunning) {
-    // log('warn', 'worker already running');
-    return;
-  }
+  if (isRunning) return;
   isRunning = true;
   isShuttingDown = false;
 
-//   log('info', 'worker starting', {
-//     worker_id: CONFIG.worker_id,
-//     poll_interval_ms: CONFIG.poll_interval_ms,
-//     watchdog_interval_ms: CONFIG.watchdog_interval_ms,
-//   });
-
-  // ابدأ Watchdog فوراً ثم كل 30 ثانية
   runWatchdog();
   watchdogTimer = setInterval(runWatchdog, CONFIG.watchdog_interval_ms);
 
-  // ابدأ poll loop
   pollLoop();
 };
 
 const stop = async () => {
   if (!isRunning) return;
-//   log('info', 'worker stopping...');
   isShuttingDown = true;
 
   if (pollTimer) clearTimeout(pollTimer);
   if (watchdogTimer) clearInterval(watchdogTimer);
 
-  // انتظر حتى تنتهي المعالجة الحالية (بحد أقصى 30 ثانية)
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
     const activeRes = await pool.query(
@@ -399,17 +383,12 @@ const stop = async () => {
   }
 
   isRunning = false;
-//   log('info', 'worker stopped');
 };
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Exports
-// ═══════════════════════════════════════════════════════════════════════════
 
 module.exports = {
   start,
   stop,
-  processOneJob,  
-  runWatchdog,   
+  processOneJob,
+  runWatchdog,
   CONFIG,
 };

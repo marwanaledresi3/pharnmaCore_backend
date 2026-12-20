@@ -6,9 +6,13 @@ const NumberingService = require('../numberingService');
 const {
   round2,
   assertBalanced,
-  requireActiveAccounts,
+  requireActiveAccountsByRole, // ← محدّث (بدلاً من requireActiveAccounts)
   verifyJournalEntry,
 } = require('../journalHelper');
+
+// ═══════════════════════════════════════════════════════════════
+// Helpers
+// ═══════════════════════════════════════════════════════════════
 
 async function setAuditContext(client, companyId, userId) {
   await client.query(`SELECT set_config('app.company_id', $1, true)`, [companyId]);
@@ -21,11 +25,7 @@ async function assertPeriodOpen(client, companyId, entryDate) {
   if (!entryDate) return;
 
   const res = await client.query(
-    `SELECT id, name, status
-       FROM accounting_periods
-      WHERE company_id = $1
-        AND $2::date BETWEEN start_date AND end_date
-      LIMIT 1`,
+    `SELECT id, name, status FROM accounting_periods WHERE company_id = $1 AND $2::date BETWEEN start_date AND end_date LIMIT 1`,
     [companyId, entryDate]
   );
 
@@ -38,6 +38,9 @@ async function assertPeriodOpen(client, companyId, entryDate) {
   }
 }
 
+/**
+ * حساب مبلغ الإهلاك الشهري
+ */
 function calculateMonthlyDepreciationAmount(asset, monthsElapsed = 0) {
   const cost = Number(asset.purchase_cost || 0);
   const salvage = Number(asset.salvage_value || 0);
@@ -64,13 +67,16 @@ function calculateMonthlyDepreciationAmount(asset, monthsElapsed = 0) {
   return round2(Math.min(raw, maxDepreciable));
 }
 
+// ═══════════════════════════════════════════════════════════════
+// 1) تشغيل الإهلاك لفترة
+// ═══════════════════════════════════════════════════════════════
+
 const runDepreciationForPeriod = async (companyId, userId, { period_date, auto_post = true } = {}) => {
   const targetDate = period_date || new Date().toISOString().slice(0, 10);
   const periodMonth = targetDate.slice(0, 7); // YYYY-MM
 
   const client = await pool.connect();
   let transactionStarted = false;
-
   try {
     await client.query('BEGIN');
     transactionStarted = true;
@@ -80,18 +86,21 @@ const runDepreciationForPeriod = async (companyId, userId, { period_date, auto_p
       await assertPeriodOpen(client, companyId, targetDate);
     }
 
-    const accMap = await requireActiveAccounts(
+    // ─── جلب الحسابات الافتراضية عبر roleKeys ───
+    // قبل: const accMap = await requireActiveAccounts(client, companyId, ['1221', '5250'], ...);
+    // بعد:
+    const defaultAccounts = await requireActiveAccountsByRole(
       client,
       companyId,
-      ['1221', '5250'],
+      ['ACCUMULATED_DEPRECIATION', 'DEPRECIATION_EXPENSE'],
       'في تشغيل إهلاك الأصول الثابتة'
     );
 
     const { rows: assets } = await client.query(
       `SELECT
-         fa.*,
-         ac.depreciation_expense_account_id,
-         ac.accumulated_depreciation_account_id
+        fa.*,
+        ac.depreciation_expense_account_id,
+        ac.accumulated_depreciation_account_id
        FROM fixed_assets fa
        LEFT JOIN asset_categories ac ON ac.id = fa.category_id
        WHERE fa.company_id = $1
@@ -102,7 +111,6 @@ const runDepreciationForPeriod = async (companyId, userId, { period_date, auto_p
     );
 
     const processed = [];
-
     for (const asset of assets) {
       // منع تكرار إهلاك نفس الأصل لنفس الشهر
       const dup = await client.query(
@@ -120,15 +128,19 @@ const runDepreciationForPeriod = async (companyId, userId, { period_date, auto_p
         [asset.id]
       );
       const monthsElapsed = countRes.rows[0]?.cnt || 0;
-
       const depAmount = calculateMonthlyDepreciationAmount(asset, monthsElapsed);
       if (depAmount <= 0) continue;
 
       const newAccum = round2(Number(asset.accumulated_depreciation || 0) + depAmount);
       const newBookValue = round2(Number(asset.purchase_cost || 0) - newAccum);
 
-      const expenseAccountId = asset.depreciation_expense_account_id || accMap['5250'];
-      const accumAccountId = asset.accumulated_depreciation_account_id || accMap['1221'];
+      // ─── تحديد حسابات الإهلاك ───
+      // الأولوية: asset.depreciation_expense_account_id → defaultAccounts.DEPRECIATION_EXPENSE
+      const expenseAccountId = asset.depreciation_expense_account_id || defaultAccounts.DEPRECIATION_EXPENSE;
+      
+      // الأولوية: asset.accumulated_depreciation_account_id → defaultAccounts.ACCUMULATED_DEPRECIATION
+      const accumAccountId = asset.accumulated_depreciation_account_id || defaultAccounts.ACCUMULATED_DEPRECIATION;
+
       const costCenterId = asset.cost_center_id || null;
 
       const depNumber = await NumberingService.next(client, companyId, 'asset_depreciation', {
@@ -165,17 +177,18 @@ const runDepreciationForPeriod = async (companyId, userId, { period_date, auto_p
       });
 
       await verifyJournalEntry(client, je.id, `في إهلاك الأصل ${asset.asset_number}`);
+
       if (auto_post) {
         await JournalEntry.post(client, companyId, je.id, userId);
       }
 
       const depIns = await client.query(
         `INSERT INTO asset_depreciations (
-           company_id, asset_id, depreciation_number, depreciation_date,
-           amount, accumulated_after, book_value_after, journal_entry_id, created_by
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         RETURNING *`,
+          company_id, asset_id, depreciation_number, depreciation_date,
+          amount, accumulated_after, book_value_after, journal_entry_id, created_by
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        RETURNING *`,
         [
           companyId,
           asset.id,
@@ -189,16 +202,17 @@ const runDepreciationForPeriod = async (companyId, userId, { period_date, auto_p
         ]
       );
 
-      const nextStatus = newBookValue <= Number(asset.salvage_value || 0) + 0.005
+      // تحديث الأصل
+      const nextStatus = newBookValue <= Number(asset.salvage_value || 0) + 0.01
         ? 'fully_depreciated'
-        : asset.status;
+        : 'active';
 
       await client.query(
-        `UPDATE fixed_assets
-         SET accumulated_depreciation = $1,
-             book_value = $2,
-             status = $3,
-             updated_at = NOW()
+        `UPDATE fixed_assets SET
+          accumulated_depreciation = $1,
+          book_value = $2,
+          status = $3,
+          updated_at = NOW()
          WHERE id = $4 AND company_id = $5`,
         [newAccum, newBookValue, nextStatus, asset.id, companyId]
       );
@@ -230,6 +244,10 @@ const runDepreciationForPeriod = async (companyId, userId, { period_date, auto_p
   }
 };
 
+// ═══════════════════════════════════════════════════════════════
+// 2) قائمة الإهلاكات
+// ═══════════════════════════════════════════════════════════════
+
 const listDepreciations = async (companyId, { asset_id, date_from, date_to } = {}) => {
   const params = [companyId];
   const conds = ['ad.company_id = $1'];
@@ -238,32 +256,38 @@ const listDepreciations = async (companyId, { asset_id, date_from, date_to } = {
     params.push(asset_id);
     conds.push(`ad.asset_id = $${params.length}`);
   }
+
   if (date_from) {
     params.push(date_from);
     conds.push(`ad.depreciation_date >= $${params.length}`);
   }
+
   if (date_to) {
     params.push(date_to);
     conds.push(`ad.depreciation_date <= $${params.length}`);
   }
 
   const { rows } = await pool.query(
-    `SELECT
-       ad.*,
-       fa.asset_number,
-       fa.name AS asset_name,
-       fa.cost_center_id,
-       je.entry_number_display AS journal_entry_number
-     FROM asset_depreciations ad
-     JOIN fixed_assets fa ON fa.id = ad.asset_id
-     LEFT JOIN journal_entries je ON je.id = ad.journal_entry_id
-     WHERE ${conds.join(' AND ')}
+    `SELECT 
+       ad.*, 
+       fa.asset_number, 
+       fa.name AS asset_name, 
+       fa.cost_center_id, 
+       je.entry_number_display AS journal_entry_number 
+     FROM asset_depreciations ad 
+     JOIN fixed_assets fa ON fa.id = ad.asset_id 
+     LEFT JOIN journal_entries je ON je.id = ad.journal_entry_id 
+     WHERE ${conds.join(' AND ')} 
      ORDER BY ad.depreciation_date DESC, ad.created_at DESC`,
     params
   );
 
   return rows;
 };
+
+// ═══════════════════════════════════════════════════════════════
+// Exports
+// ═══════════════════════════════════════════════════════════════
 
 module.exports = {
   runDepreciationForPeriod,

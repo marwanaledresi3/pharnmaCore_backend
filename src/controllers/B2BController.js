@@ -229,6 +229,26 @@ const getCompanyStock = asyncHandler(async (req, res) => {
 
   // 3) جلب مخزون الشركة (منتجات + batches + units)
   const products = await Product.getAllStock(id);
+  const publicProducts = products.map((product) => {
+    const publicProduct = { ...product };
+    delete publicProduct.standard_cost;
+    delete publicProduct.cost_price;
+    delete publicProduct.markup_percentage;
+    delete publicProduct.pricing_policy;
+    publicProduct.batches = (product.batches || []).map((batch) => {
+      const publicBatch = { ...batch };
+      delete publicBatch.cost_price;
+      delete publicBatch.cost_price_base;
+      return publicBatch;
+    });
+    publicProduct.units = (product.units || []).map((unit) => {
+      const publicUnit = { ...unit };
+      delete publicUnit.purchase_price;
+      delete publicUnit.min_selling_price;
+      return publicUnit;
+    });
+    return publicProduct;
+  });
 
   res.json({
     success: true,
@@ -236,7 +256,7 @@ const getCompanyStock = asyncHandler(async (req, res) => {
       id: company.rows[0].id,
       name: company.rows[0].name,
     },
-    data: products,
+    data: publicProducts,
   });
 });
 

@@ -11,10 +11,9 @@ const {
   sendHrNotification,
   notifyManagers,
 } = require('./hr/notificationHelper');
-
 const {
   round2,
-  requireActiveAccounts,
+  requireActiveAccountsByRole, // ← محدّث (بدلاً من requireActiveAccounts)
   verifyJournalEntry,
   buildPayrollLines,
 } = require('./journalHelper');
@@ -22,28 +21,29 @@ const {
 // ═══════════════════════════════════════════════════════════════
 // حساب راتب موظف واحد
 // ═══════════════════════════════════════════════════════════════
+
 const calcEmployee = (emp, att, leave, settings) => {
   const workingDays = 30;
-  const basic      = Number(emp.basic_salary) || 0;
-  const housing    = Number(emp.housing_allowance) || 0;
-  const transport  = Number(emp.transport_allowance) || 0;
-  const other      = Number(emp.other_allowances) || 0;
-  const dailyRate  = (basic + housing + transport + other) / workingDays;
+  const basic = Number(emp.basic_salary) || 0;
+  const housing = Number(emp.housing_allowance) || 0;
+  const transport = Number(emp.transport_allowance) || 0;
+  const other = Number(emp.other_allowances) || 0;
+  const dailyRate = (basic + housing + transport + other) / workingDays;
 
   const absentDays = att ? parseInt(att.absent_days, 10) : 0;
   const unpaidDays = leave ? parseFloat(leave.days) : 0;
   const absenceDeduction = round2((absentDays + unpaidDays) * dailyRate);
 
-  const overtimeHours  = att ? parseFloat(att.overtime_hours) : 0;
-  const overtimeRate   = Number(settings.hr_overtime_rate ?? 1.5);
+  const overtimeHours = att ? parseFloat(att.overtime_hours) : 0;
+  const overtimeRate = Number(settings.hr_overtime_rate ?? 1.5);
   const overtimeAmount = round2(overtimeHours * (dailyRate / 8) * overtimeRate);
 
   // تأمينات
-  const socialEnabled  = settings.hr_social_insurance_enabled ?? true;
-  const socialRate     = Number(settings.hr_social_employee_rate ?? 9.75);
-  const socialBase     = settings.hr_social_base ?? 'basic';
-  const socialMinBase  = Number(settings.hr_social_min_base ?? 0);
-  const socialMaxBase  = Number(settings.hr_social_max_base ?? 45000);
+  const socialEnabled = settings.hr_social_insurance_enabled ?? true;
+  const socialRate = Number(settings.hr_social_employee_rate ?? 9.75);
+  const socialBase = settings.hr_social_base ?? 'basic';
+  const socialMinBase = Number(settings.hr_social_min_base ?? 0);
+  const socialMaxBase = Number(settings.hr_social_max_base ?? 45000);
 
   let socialBaseAmount = socialBase === 'gross'
     ? basic + housing + transport + other
@@ -54,40 +54,40 @@ const calcEmployee = (emp, att, leave, settings) => {
   const socialInsurance = socialEnabled ? round2(socialBaseAmount * socialRate / 100) : 0;
 
   // ضريبة دخل
-  const taxEnabled   = settings.hr_tax_enabled ?? true;
-  const taxThreshold = Number(settings.hr_tax_exemption_threshold ?? 3000);
-  const taxRate      = Number(settings.hr_tax_rate ?? 5);
-
-  const taxableIncome = basic + housing + transport - socialInsurance;
-  const taxDeduction  = taxEnabled && taxableIncome > taxThreshold
+  const taxEnabled = settings.hr_tax_enabled ?? false;
+  const taxThreshold = Number(settings.hr_tax_exemption_threshold ?? 0);
+  const taxRate = Number(settings.hr_tax_rate ?? 0);
+  const taxableIncome = basic + housing + transport + other + overtimeAmount - socialInsurance;
+  const taxDeduction = taxEnabled && taxableIncome > taxThreshold
     ? round2((taxableIncome - taxThreshold) * taxRate / 100)
     : 0;
 
-  const grossSalary     = round2(basic + housing + transport + other + overtimeAmount);
+  const grossSalary = round2(basic + housing + transport + other + overtimeAmount);
   const totalDeductions = round2(absenceDeduction + socialInsurance + taxDeduction);
-  const netSalary       = round2(grossSalary - totalDeductions);
+  const netSalary = round2(grossSalary - totalDeductions);
 
   return {
-    basic_salary:        round2(basic),
-    housing_allowance:   round2(housing),
+    basic_salary: round2(basic),
+    housing_allowance: round2(housing),
     transport_allowance: round2(transport),
-    other_allowances:    round2(other),
-    overtime_amount:     overtimeAmount,
-    bonus_amount:        0,
-    gross_salary:        grossSalary,
-    absence_deduction:   absenceDeduction,
-    tax_deduction:       taxDeduction,
-    social_insurance:    socialInsurance,
-    loan_deduction:      0,
-    other_deductions:    0,
-    total_deductions:    totalDeductions,
-    net_salary:          netSalary,
+    other_allowances: round2(other),
+    overtime_amount: overtimeAmount,
+    bonus_amount: 0,
+    gross_salary: grossSalary,
+    absence_deduction: absenceDeduction,
+    tax_deduction: taxDeduction,
+    social_insurance: socialInsurance,
+    loan_deduction: 0,
+    other_deductions: 0,
+    total_deductions: totalDeductions,
+    net_salary: netSalary,
   };
 };
 
 // ═══════════════════════════════════════════════════════════════
-// CREATE — حساب مسير (draft)
+// CREATE — إنشاء مسير رواتب
 // ═══════════════════════════════════════════════════════════════
+
 const create = async (companyId, userId, payload) => {
   const client = await pool.connect();
   let started = false;
@@ -102,8 +102,8 @@ const create = async (companyId, userId, payload) => {
     // 1) فحص التكرار
     const dup = await client.query(
       `SELECT id FROM payroll_runs
-        WHERE company_id = $1 AND period_year = $2 AND period_month = $3
-          AND status <> 'cancelled'`,
+       WHERE company_id = $1 AND period_year = $2 AND period_month = $3
+       AND status <> 'cancelled'`,
       [companyId, year, month]
     );
     if (dup.rowCount) {
@@ -132,31 +132,28 @@ const create = async (companyId, userId, payload) => {
     // 4) جلب الحضور
     const monthStart = `${year}-${String(month).padStart(2, '0')}-01`;
     const nextMonth = month === 12 ? 1 : month + 1;
-    const nextYear  = month === 12 ? year + 1 : year;
-    const monthEnd  = `${nextYear}-${String(nextMonth).padStart(2, '0')}-01`;
+    const nextYear = month === 12 ? year + 1 : year;
+    const monthEnd = `${nextYear}-${String(nextMonth).padStart(2, '0')}-01`;
 
     const attRes = await client.query(
       `SELECT employee_id,
               COUNT(*) FILTER (WHERE status = 'absent') AS absent_days,
-              COALESCE(SUM(overtime_hours), 0)          AS overtime_hours
-         FROM attendance
-        WHERE company_id = $1
-          AND work_date >= $2 AND work_date < $3
-        GROUP BY employee_id`,
+              COALESCE(SUM(overtime_hours), 0) AS overtime_hours
+       FROM attendance
+       WHERE company_id = $1
+         AND work_date >= $2 AND work_date < $3
+       GROUP BY employee_id`,
       [companyId, monthStart, monthEnd]
     );
     const attMap = Object.fromEntries(attRes.rows.map(a => [a.employee_id, a]));
 
-    // 5) جلب الإجازات غير المدفوعة
     const leaveRes = await client.query(
-      `SELECT lr.employee_id, SUM(lr.days_count) AS days
-         FROM leave_requests lr
-         JOIN leave_types lt ON lt.id = lr.leave_type_id
-        WHERE lr.company_id = $1
-          AND lr.status = 'approved'
-          AND lt.is_paid = false
-          AND lr.start_date < $3 AND lr.end_date >= $2
-        GROUP BY lr.employee_id`,
+      `SELECT employee_id, SUM(days_count) AS days
+       FROM leave_requests
+       WHERE company_id = $1
+         AND status = 'approved'
+         AND start_date >= $2 AND start_date < $3
+       GROUP BY employee_id`,
       [companyId, monthStart, monthEnd]
     );
     const leaveMap = Object.fromEntries(leaveRes.rows.map(l => [l.employee_id, l]));
@@ -175,7 +172,6 @@ const create = async (companyId, userId, payload) => {
 
     // 8) حساب كل موظف
     let totalGross = 0, totalDed = 0, totalNet = 0;
-
     for (const emp of employees) {
       const calc = calcEmployee(emp, attMap[emp.id], leaveMap[emp.id], settings);
       await PayrollItem.create(client, companyId, {
@@ -184,8 +180,8 @@ const create = async (companyId, userId, payload) => {
         ...calc,
       });
       totalGross += calc.gross_salary;
-      totalDed   += calc.total_deductions;
-      totalNet   += calc.net_salary;
+      totalDed += calc.total_deductions;
+      totalNet += calc.net_salary;
     }
 
     // 9) تحديث الإجماليات
@@ -196,7 +192,6 @@ const create = async (companyId, userId, payload) => {
     });
 
     const full = await PayrollRun.findWithItems(companyId, run.id);
-
     await client.query('COMMIT');
     started = false;
 
@@ -239,6 +234,7 @@ const create = async (companyId, userId, payload) => {
 // ═══════════════════════════════════════════════════════════════
 // POST — ترحيل المسير → قيد محاسبي
 // ═══════════════════════════════════════════════════════════════
+
 const post = async (companyId, id, userId) => {
   const client = await pool.connect();
   let started = false;
@@ -253,8 +249,8 @@ const post = async (companyId, id, userId) => {
     // 1) قفل المسير
     const lockRes = await client.query(
       `SELECT * FROM payroll_runs
-        WHERE id = $1 AND company_id = $2
-        FOR UPDATE`,
+       WHERE id = $1 AND company_id = $2
+       FOR UPDATE`,
       [id, companyId]
     );
     run = lockRes.rows[0];
@@ -262,26 +258,63 @@ const post = async (companyId, id, userId) => {
     if (run.status === 'paid') throw new ApiError(400, 'المسير مُرحّل مسبقاً');
     if (run.status === 'cancelled') throw new ApiError(400, 'المسير ملغى');
 
-    // 2) جلب الحسابات
-    const accounts = await requireActiveAccounts(
-      client, companyId,
-      ['512', '5240', '2130', '2131', '2132'],
+    // 2) جلب الحسابات عبر roleKeys (بدلاً من الأكواد الثابتة)
+    // قبل: const accounts = await requireActiveAccounts(client, companyId, ['512', '5240', '2130', '2131', '2132'], ...);
+    // بعد:
+    const accounts = await requireActiveAccountsByRole(
+      client,
+      companyId,
+      [
+        'SALARIES_EXPENSE',
+        'SOCIAL_INSURANCE_EXPENSE',
+        'SALARIES_PAYABLE',
+        'SOCIAL_INSURANCE_PAYABLE',
+        'INCOME_TAX_PAYABLE',
+      ],
       'في ترحيل مسير الرواتب'
     );
 
     // 3) الإجماليات
-    const totals = await PayrollItem.getTotals(client, id);
-    const employerSocial = round2(Number(totals.basic_total) * 0.12);
+    const totals = await client.query(
+      `SELECT
+        COALESCE(SUM(gross_salary), 0)::numeric AS total_gross,
+        COALESCE(SUM(social_insurance), 0)::numeric AS total_social,
+        COALESCE(SUM(tax_deduction), 0)::numeric AS total_tax,
+        COALESCE(SUM(net_salary), 0)::numeric AS total_net
+       FROM payroll_items
+       WHERE payroll_run_id = $1`,
+      [id]
+    );
+    const t = totals.rows[0];
+    const gross = round2(t.total_gross);
+    const socialEmployee = round2(t.total_social);
+    const tax = round2(t.total_tax);
+    const net = round2(t.total_net);
 
-    // 4) بناء السطور
+    // حساب حصة الشركة من التأمينات (نفس النسبة)
+    const settings = await settingsService.getMany(companyId, [
+      'hr_social_insurance_enabled',
+      'hr_social_employer_rate',
+    ], client);
+    const socialEnabled = settings.hr_social_insurance_enabled ?? true;
+    const employerRate = Number(settings.hr_social_employer_rate ?? 11.25);
+    const socialEmployer = socialEnabled ? round2(gross * employerRate / 100) : 0;
+
+    // 4) بناء السطور باستخدام buildPayrollLines
     const lines = buildPayrollLines({
-      accounts,
-      gross:          Number(totals.total_gross),
-      net:            Number(totals.total_net),
-      employeeSocial: Number(totals.social_employee),
-      employerSocial,
-      tax:            Number(totals.tax_total),
-      reference:      run.run_number,
+      accounts: {
+        SALARIES_EXPENSE: accounts.SALARIES_EXPENSE,
+        SOCIAL_INSURANCE_EXPENSE: accounts.SOCIAL_INSURANCE_EXPENSE,
+        SALARIES_PAYABLE: accounts.SALARIES_PAYABLE,
+        SOCIAL_INSURANCE_PAYABLE: accounts.SOCIAL_INSURANCE_PAYABLE,
+        INCOME_TAX_PAYABLE: accounts.INCOME_TAX_PAYABLE,
+      },
+      gross,
+      net,
+      employeeSocial: socialEmployee,
+      employerSocial: socialEmployer,
+      tax,
+      reference: run.run_number,
     });
 
     // 5) إنشاء القيد
@@ -312,17 +345,15 @@ const post = async (companyId, id, userId) => {
     try {
       const settings = await settingsService.getMany(companyId, ['hr_notify_payroll_ready']);
       const enabled = settings.hr_notify_payroll_ready ?? true;
-
       if (enabled) {
         const { rows: employeesWithUsers } = await pool.query(
           `SELECT e.user_id, pi.net_salary, e.full_name
-             FROM payroll_items pi
-             JOIN employees e ON e.id = pi.employee_id
-            WHERE pi.payroll_run_id = $1
-              AND e.user_id IS NOT NULL`,
+           FROM payroll_items pi
+           JOIN employees e ON e.id = pi.employee_id
+           WHERE pi.payroll_run_id = $1
+             AND e.user_id IS NOT NULL`,
           [run.id]
         );
-
         for (const emp of employeesWithUsers) {
           await sendHrNotification({
             companyId,

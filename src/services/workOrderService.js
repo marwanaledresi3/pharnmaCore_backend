@@ -4,11 +4,8 @@ const ApiError = require('../errors/ApiError');
 const WorkOrder = require('../models/WorkOrder');
 const NumberingService = require('./numberingService');
 const approvalEngine = require('./approvals/approvalEngineService');
-const { setTenantContext, round2 } = require('./treasury/treasuryHelper');
+const { setTenantContext, withTenantRead, round2 } = require('./treasury/treasuryHelper');
 
-// ═══════════════════════════════════════════════════════════════
-// أدوات تحقق
-// ═══════════════════════════════════════════════════════════════
 function parsePositiveNumber(value, fieldName) {
   const num = Number(value);
   if (!Number.isFinite(num) || num <= 0) {
@@ -43,9 +40,6 @@ function parseRating(value) {
   return rating;
 }
 
-// ═══════════════════════════════════════════════════════════════
-// تحويل أخطاء PostgreSQL
-// ═══════════════════════════════════════════════════════════════
 function mapPgWoError(err) {
   if (err instanceof ApiError) return err;
 
@@ -78,35 +72,36 @@ function mapPgWoError(err) {
   return err;
 }
 
-// ═══════════════════════════════════════════════════════════════
-// غلاف معاملة موحّد
-// ═══════════════════════════════════════════════════════════════
 async function runInTx(companyId, userId, exec, { afterCommit } = {}) {
   const client = await pool.connect();
+  let destroyClient = false;
   try {
     await client.query('BEGIN');
     await setTenantContext(client, companyId, userId);
     const result = await exec(client);
     await client.query('COMMIT');
 
-    // إشعارات بعد الـ commit (لا تُفشل العملية)
     if (typeof afterCommit === 'function') {
-      try { await afterCommit(result); }
-      catch (e) { console.error('[workOrderService] afterCommit failed:', e.message); }
+      try {
+        await afterCommit(result);
+      } catch (e) {
+        console.error('[workOrderService] afterCommit failed:', e.message);
+      }
     }
     return result;
   } catch (err) {
-    try { await client.query('ROLLBACK'); }
-    catch (e) { console.error('[workOrderService] ROLLBACK failed:', e.message); }
+    try {
+      await client.query('ROLLBACK');
+    } catch (e) {
+      destroyClient = true;
+      console.error('[workOrderService] ROLLBACK failed:', e.message);
+    }
     throw mapPgWoError(err);
   } finally {
-    client.release();
+    client.release(destroyClient);
   }
 }
 
-// ═══════════════════════════════════════════════════════════════
-// تحقق وحدة الخدمات
-// ═══════════════════════════════════════════════════════════════
 async function ensureServicesModuleEnabled(client, companyId) {
   const { rows } = await client.query(
     `SELECT public.fn_is_module_enabled($1, 'services') AS enabled`,
@@ -117,9 +112,30 @@ async function ensureServicesModuleEnabled(client, companyId) {
   }
 }
 
-// ═══════════════════════════════════════════════════════════════
-// تحديد العملة ونسبة الضريبة
-// ═══════════════════════════════════════════════════════════════
+async function validateCompanyRefs(client, companyId, payload) {
+  if (payload.branch_id) {
+    const { rowCount } = await client.query(
+      `SELECT id FROM branches WHERE id = $1 AND company_id = $2 LIMIT 1`,
+      [payload.branch_id, companyId]
+    );
+    if (!rowCount) throw new ApiError(400, 'الفرع المحدد غير موجود في هذه الشركة');
+  }
+  if (payload.cost_center_id) {
+    const { rowCount } = await client.query(
+      `SELECT id FROM cost_centers WHERE id = $1 AND company_id = $2 LIMIT 1`,
+      [payload.cost_center_id, companyId]
+    );
+    if (!rowCount) throw new ApiError(400, 'مركز التكلفة المحدد غير موجود في هذه الشركة');
+  }
+  if (payload.assigned_employee_id) {
+    const { rowCount } = await client.query(
+      `SELECT id FROM employees WHERE id = $1 AND company_id = $2 LIMIT 1`,
+      [payload.assigned_employee_id, companyId]
+    );
+    if (!rowCount) throw new ApiError(400, 'الموظف المكلف غير موجود في هذه الشركة');
+  }
+}
+
 async function resolveCurrencyAndTax(client, companyId, payload) {
   let currencyId = payload.currency_id || null;
   let contractTaxRate = 0;
@@ -153,22 +169,18 @@ async function resolveCurrencyAndTax(client, companyId, payload) {
   return { currencyId, contractTaxRate };
 }
 
-// ═══════════════════════════════════════════════════════════════
-// قراءة
-// ═══════════════════════════════════════════════════════════════
 async function list(companyId, filters = {}) {
-  return WorkOrder.list(companyId, filters);
+  return withTenantRead(companyId, (client) => WorkOrder.list(companyId, filters, client));
 }
 
 async function getById(companyId, id) {
-  const wo = await WorkOrder.findById(companyId, id);
-  if (!wo) throw new ApiError(404, 'أمر العمل غير موجود');
-  return wo;
+  return withTenantRead(companyId, async (client) => {
+    const wo = await WorkOrder.findById(companyId, id, client);
+    if (!wo) throw new ApiError(404, 'أمر العمل غير موجود');
+    return wo;
+  });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// إنشاء
-// ═══════════════════════════════════════════════════════════════
 async function create(companyId, userId, payload) {
   return runInTx(companyId, userId, async (client) => {
     await ensureServicesModuleEnabled(client, companyId);
@@ -198,6 +210,8 @@ async function create(companyId, userId, payload) {
     if (!WorkOrder.VALID_WO_STATUSES.includes(status)) {
       throw new ApiError(400, `حالة أمر العمل غير صالحة: ${status}`);
     }
+
+    await validateCompanyRefs(client, companyId, payload);
 
     const { currencyId, contractTaxRate } = await resolveCurrencyAndTax(client, companyId, payload);
 
@@ -265,9 +279,6 @@ async function create(companyId, userId, payload) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// تحديث
-// ═══════════════════════════════════════════════════════════════
 async function update(companyId, userId, id, payload) {
   return runInTx(companyId, userId, async (client) => {
     await ensureServicesModuleEnabled(client, companyId);
@@ -309,6 +320,8 @@ async function update(companyId, userId, id, payload) {
     if (payload.billable_amount !== undefined)
       parseNonNegativeNumber(payload.billable_amount, 'billable_amount');
     if (payload.tax_rate !== undefined) parsePercentNumber(payload.tax_rate, 'tax_rate');
+
+    await validateCompanyRefs(client, companyId, payload);
 
     const allowed = [
       'title',
@@ -355,9 +368,6 @@ async function update(companyId, userId, id, payload) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// إرسال للاعتماد
-// ═══════════════════════════════════════════════════════════════
 async function submit(companyId, userId, id) {
   let approvalOutcome = null;
 
@@ -393,7 +403,10 @@ async function submit(companyId, userId, id) {
       );
 
       if (approvalOutcome.auto_approved) {
-        await WorkOrder.transitionStatus(companyId, id, 'scheduled', { actorId: userId }, client);
+        const latest = await WorkOrder.lockById(companyId, id, client);
+        if (latest && latest.status !== 'scheduled') {
+          await WorkOrder.transitionStatus(companyId, id, 'scheduled', { actorId: userId }, client);
+        }
       }
 
       return WorkOrder.findById(companyId, id, client);
@@ -412,9 +425,6 @@ async function submit(companyId, userId, id) {
   };
 }
 
-// ═══════════════════════════════════════════════════════════════
-// تغيير الحالة
-// ═══════════════════════════════════════════════════════════════
 async function transitionStatus(companyId, userId, id, targetStatus, extra = {}) {
   return runInTx(companyId, userId, async (client) => {
     await ensureServicesModuleEnabled(client, companyId);
@@ -469,14 +479,10 @@ async function transitionStatus(companyId, userId, id, targetStatus, extra = {})
   });
 }
 
-// alias للتوافق
 async function updateStatus(companyId, userId, id, targetStatus, extra = {}) {
   return transitionStatus(companyId, userId, id, targetStatus, extra);
 }
 
-// ═══════════════════════════════════════════════════════════════
-// فوترة أمر العمل
-// ═══════════════════════════════════════════════════════════════
 async function invoiceWorkOrder(companyId, userId, id) {
   return runInTx(companyId, userId, async (client) => {
     await ensureServicesModuleEnabled(client, companyId);
@@ -491,14 +497,10 @@ async function invoiceWorkOrder(companyId, userId, id) {
   });
 }
 
-// alias للتوافق
 async function invoice(companyId, userId, id) {
   return invoiceWorkOrder(companyId, userId, id);
 }
 
-// ═══════════════════════════════════════════════════════════════
-// Timesheets
-// ═══════════════════════════════════════════════════════════════
 async function addTimesheet(companyId, userId, workOrderId, payload, canAutoApprove = false) {
   return runInTx(companyId, userId, async (client) => {
     await ensureServicesModuleEnabled(client, companyId);
@@ -511,6 +513,13 @@ async function addTimesheet(companyId, userId, workOrderId, payload, canAutoAppr
 
     if (!payload.employee_id) {
       throw new ApiError(400, 'الموظف (employee_id) مطلوب لسجل ساعات العمل');
+    }
+    const { rowCount: empOk } = await client.query(
+      `SELECT id FROM employees WHERE id = $1 AND company_id = $2 LIMIT 1`,
+      [payload.employee_id, companyId]
+    );
+    if (!empOk) {
+      throw new ApiError(400, 'الموظف المحدد غير موجود في هذه الشركة');
     }
 
     const hoursWorked = parsePositiveNumber(payload.hours_worked, 'hours_worked');
@@ -578,9 +587,6 @@ async function decideTimesheet(companyId, userId, timesheetId, decision) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// المواد / قطع الغيار
-// ═══════════════════════════════════════════════════════════════
 async function addMaterial(companyId, userId, workOrderId, payload) {
   return runInTx(companyId, userId, async (client) => {
     await ensureServicesModuleEnabled(client, companyId);
@@ -593,6 +599,12 @@ async function addMaterial(companyId, userId, workOrderId, payload) {
 
     if (!payload.product_id) throw new ApiError(400, 'الصنف (product_id) مطلوب');
     if (!payload.warehouse_id) throw new ApiError(400, 'المستودع (warehouse_id) مطلوب');
+
+    const { rowCount: whOk } = await client.query(
+      `SELECT id FROM warehouses WHERE id = $1 AND company_id = $2 LIMIT 1`,
+      [payload.warehouse_id, companyId]
+    );
+    if (!whOk) throw new ApiError(400, 'المستودع المحدد غير موجود في هذه الشركة');
 
     const qty = parsePositiveNumber(payload.quantity, 'quantity');
     const conv =
@@ -628,7 +640,7 @@ async function addMaterial(companyId, userId, workOrderId, payload) {
 
     const shouldIssueImmediately =
       payload.auto_issue === true ||
-      (!payload.save_as_draft && payload.auto_issue !== false && payload.save_as_draft === false);
+      (payload.auto_issue !== false && payload.save_as_draft === false);
 
     if (shouldIssueImmediately) {
       await WorkOrder.issueMaterial(companyId, createdMat.id, userId, client);
@@ -650,9 +662,6 @@ async function issueMaterial(companyId, userId, materialId) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════
-// التصدير
-// ═══════════════════════════════════════════════════════════════
 module.exports = {
   list,
   getById,
@@ -660,9 +669,9 @@ module.exports = {
   update,
   submit,
   transitionStatus,
-  updateStatus, // alias
+  updateStatus,
   invoiceWorkOrder,
-  invoice, // alias
+  invoice,
   addTimesheet,
   decideTimesheet,
   addMaterial,
